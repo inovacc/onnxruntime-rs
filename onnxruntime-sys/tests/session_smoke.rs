@@ -101,12 +101,13 @@ unsafe fn check(api: &sys::OrtApi, status: *mut sys::OrtStatus, what: &str) {
     if status.is_null() {
         return;
     }
-    // The inner `unsafe` blocks are deliberate. This crate is edition 2018, so
-    // an `unsafe fn` body is still implicitly unsafe and they are not strictly
-    // required -- but they keep one SAFETY justification attached to each
-    // unsafe operation instead of one blanket claim over the whole function,
-    // and they are what `unsafe_op_in_unsafe_fn` (warn-by-default from edition
-    // 2024) will require. rustc does not flag them as `unused_unsafe`.
+    // The inner `unsafe` blocks are deliberate. The edition alone would not
+    // require them -- an `unsafe fn` body is implicitly unsafe before edition
+    // 2024 -- but they keep one SAFETY justification attached to each unsafe
+    // operation instead of one blanket claim over the whole function, and they
+    // are what `unsafe_op_in_unsafe_fn` requires. That lint is set to `warn` in
+    // the workspace's `[workspace.lints.rust]` regardless of edition, so this
+    // shape is required here today. rustc does not flag them as `unused_unsafe`.
     //
     // SAFETY: `status` was checked non-null just above and came from `api`, so
     // `GetErrorMessage` may read it. The pointer it returns is a NUL-terminated

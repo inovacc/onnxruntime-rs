@@ -628,9 +628,10 @@ mod tests {
     fn real_runtime_path() -> PathBuf {
         match std::env::var(ORT_DYLIB_PATH_ENV) {
             Ok(p) if !p.is_empty() => PathBuf::from(p),
-            // Positional argument, not an inline `{ORT_DYLIB_PATH_ENV}` capture:
-            // in edition 2018 a lone literal passed to `panic!` is not treated
-            // as a format string, so an inline capture would print the braces.
+            // Positional argument rather than an inline `{ORT_DYLIB_PATH_ENV}`
+            // capture. Inline captures work from edition 2021 on, so this is now
+            // style rather than necessity -- it is kept because the surrounding
+            // messages are all positional and a mix reads worse than either.
             _ => panic!(
                 "{} is not set. Run .scripts/00-B_fetch_ort_runtime.ps1 and point \
                  the variable at the onnxruntime.dll it unpacks.",

@@ -155,9 +155,9 @@ fn a_nonexistent_library_reports_the_path_it_tried() {
     let msg = err.to_string();
     assert!(
         msg.contains("definitely/not/here") || msg.contains("definitely\\not\\here"),
-        // Positional, not an inline `{msg}` capture: in edition 2018 a lone
-        // literal passed to `assert!` is NOT a format string, so an inline
-        // capture would print the braces and swallow the value.
+        // Positional rather than an inline `{msg}` capture. Inline captures
+        // work from edition 2021 on, so this is style, not necessity -- every
+        // other assertion message in this file is positional too.
         "error must name the path it tried, got: {}",
         msg
     );
