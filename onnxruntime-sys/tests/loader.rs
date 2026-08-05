@@ -7,14 +7,22 @@
 //! when it could not run proves nothing, and "nothing was actually exercised"
 //! is precisely the failure mode this crate exists to make impossible.
 //!
-//! Fetch a runtime with `.scripts/00-B_fetch_ort_runtime.ps1`, then:
+//! Fetch a runtime with `.scripts/00-B_fetch_ort_runtime.ps1` and then just run
+//! `cargo test -p onnxruntime-sys`: the repo's `.cargo/config.toml` points
+//! `ORT_DYLIB_PATH` at the fetched copy, so no per-shell setup is needed. Cargo
+//! does not override a variable that is already set, so
 //!
 //! ```powershell
-//! $env:ORT_DYLIB_PATH = (Resolve-Path 'third_party/runtime/onnxruntime-win-x64-1.28.0/lib/onnxruntime.dll').Path
+//! $env:ORT_DYLIB_PATH = 'D:\somewhere\else\onnxruntime.dll'
 //! cargo test -p onnxruntime-sys
 //! ```
+//!
+//! still points the suite wherever you say -- including at a path with nothing
+//! behind it, which is the cheapest way to confirm the failure is still loud.
 
-use onnxruntime_sys::loader::{self, LoadError};
+use std::path::{Path, PathBuf};
+
+use onnxruntime_sys::loader::{self, LoadError, PathSource};
 
 /// The library the loader is expected to resolve, or a loud failure explaining
 /// how to provide one.
@@ -32,17 +40,38 @@ fn require_env() -> String {
     }
 }
 
+/// Do two paths name the same file on disk?
+///
+/// Used instead of string equality because `path()` is now the OS's answer,
+/// while `ORT_DYLIB_PATH` may be any other spelling of the same file -- Cargo's
+/// `[env]` `relative = true` hands over `D:\repo\third_party/runtime/...` with
+/// mixed separators, for instance. The assertion is unchanged in meaning ("the
+/// loader opened the very file the variable named"); only the comparison is now
+/// file identity rather than byte equality, which is what it always meant.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 #[test]
 fn loads_the_library_named_by_ort_dylib_path() {
-    let expected = require_env();
+    let expected = PathBuf::from(require_env());
     // `unwrap_or_else` + Display, not `expect` + Debug: the whole point of
     // LoadError is an actionable message naming the file, and `expect` would
     // print the struct instead.
     let rt = loader::runtime().unwrap_or_else(|e| panic!("runtime should load: {}", e));
+    assert!(
+        same_file(rt.path(), &expected),
+        "loaded a different library than ORT_DYLIB_PATH named: loaded {}, named {}",
+        rt.path().display(),
+        expected.display()
+    );
     assert_eq!(
-        rt.path().to_string_lossy().to_lowercase(),
-        expected.to_lowercase(),
-        "loaded a different library than ORT_DYLIB_PATH named"
+        rt.path_source(),
+        PathSource::Os,
+        "path() must be the file the OS reports, not a repeat of the request"
     );
 }
 
@@ -108,10 +137,114 @@ fn a_library_that_is_not_onnx_runtime_is_refused() {
         "expected MissingSymbol, got: {:?}",
         err
     );
+    // ISS-001 changed what "naming the library" means: the error now carries the
+    // file the OS RESOLVED (`C:\WINDOWS\System32\KERNEL32.DLL`), not the bare
+    // name it was handed. So the identity of the file is asserted structurally
+    // here, and the message check below is case-insensitive because the resolved
+    // path carries Windows' own casing rather than ours.
+    match &err {
+        LoadError::MissingSymbol { path, symbol } => {
+            assert_eq!(*symbol, "OrtGetApiBase");
+            assert!(
+                path.is_absolute(),
+                "the error must name the resolved file, got: {}",
+                path.display()
+            );
+            assert_eq!(
+                path.file_name()
+                    .expect("a resolved path has a file name")
+                    .to_string_lossy()
+                    .to_lowercase(),
+                "kernel32.dll",
+                "the error names the wrong file: {}",
+                path.display()
+            );
+        }
+        other => panic!("expected MissingSymbol, got: {:?}", other),
+    }
     let msg = err.to_string();
     assert!(
-        msg.contains("OrtGetApiBase") && msg.contains("kernel32.dll"),
+        msg.contains("OrtGetApiBase") && msg.to_lowercase().contains("kernel32.dll"),
         "error must name both the symbol and the library, got: {}",
         msg
+    );
+}
+
+/// ISS-001: when a BARE library name is what gets loaded, `path()` must name the
+/// file the OS chose -- an absolute path to something that exists -- and not
+/// echo the bare name back.
+///
+/// Making bare-name resolution *deterministic* takes one step. Windows searches
+/// the directory of the running executable before `System32`, so staging a copy
+/// of the vendored runtime next to the test binary guarantees which file the
+/// search finds. That matters here: this machine has an ONNX Runtime 1.17 in
+/// `System32` — the exact DLL whose silent substitution this crate exists to
+/// prevent — and without staging, the test's outcome would depend on whatever a
+/// given machine happens to have installed.
+///
+/// The staged copy gets a name of its own rather than `onnxruntime.dll`. Windows
+/// resolves a path-less name against already-loaded modules by base name, so
+/// reusing `onnxruntime.dll` would let a sibling test's already-mapped runtime
+/// answer this one, and the OS search — the thing under test — would never run.
+#[test]
+#[cfg(windows)]
+fn a_bare_library_name_reports_the_file_the_os_resolved() {
+    let vendored = PathBuf::from(require_env());
+    let exe = std::env::current_exe().expect("a test binary knows its own path");
+    let dir = exe.parent().expect("a test binary lives in a directory");
+    // Bare name -> no separators -> the OS, not us, decides which file this is.
+    let bare = Path::new("ort_bare_name_probe.dll");
+    let staged = dir.join(bare);
+
+    std::fs::copy(&vendored, &staged).unwrap_or_else(|e| {
+        panic!(
+            "could not stage a runtime for bare-name resolution at {}: {}",
+            staged.display(),
+            e
+        )
+    });
+
+    let rt = loader::Runtime::load_from(bare)
+        .unwrap_or_else(|e| panic!("the OS should resolve the staged runtime: {}", e));
+
+    // Visible under `cargo test -- --nocapture`, so a human can read what the
+    // loader claims instead of taking the assertions' word for it.
+    println!("ORT_DYLIB_PATH  = {}", vendored.display());
+    println!("requested       = {}", bare.display());
+    println!("path() reports  = {}", rt.path().display());
+    println!("path_source()   = {:?}", rt.path_source());
+
+    assert_ne!(
+        rt.path(),
+        bare,
+        "path() echoed the bare name back instead of naming the resolved file"
+    );
+    assert!(
+        rt.path().is_absolute(),
+        "path() must be absolute, got: {}",
+        rt.path().display()
+    );
+    assert!(
+        rt.path().exists(),
+        "path() must name a file that exists, got: {}",
+        rt.path().display()
+    );
+    assert!(
+        same_file(rt.path(), &staged),
+        "path() must name the file the OS actually mapped: reported {}, staged {}",
+        rt.path().display(),
+        staged.display()
+    );
+    assert_eq!(
+        rt.path_source(),
+        PathSource::Os,
+        "the path must come from the OS, not from the request"
+    );
+    // And it really is a runtime, not just a file with the right name: proof
+    // that bare-name resolution found the staged 1.28 rather than something else.
+    assert!(
+        rt.version().starts_with("1.28"),
+        "expected the staged 1.28 runtime, got {:?}",
+        rt.version()
     );
 }

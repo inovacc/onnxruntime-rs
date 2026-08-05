@@ -31,4 +31,4 @@ include!(concat!(
 
 pub mod loader;
 
-pub use loader::{runtime, LoadError, Runtime, ORT_DYLIB_PATH_ENV};
+pub use loader::{runtime, LoadError, PathSource, Runtime, ORT_DYLIB_PATH_ENV};

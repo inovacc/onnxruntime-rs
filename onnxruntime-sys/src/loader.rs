@@ -14,6 +14,13 @@
 //!
 //! A caller that wants neither can name a file directly with
 //! [`Runtime::load_from`].
+//!
+//! Whichever candidate wins, the *requested* string is not what gets reported.
+//! As soon as the image is mapped the OS is asked which file backs it, and that
+//! answer is what [`Runtime::path`] and every [`LoadError`] carry. It matters
+//! most in exactly the case where the requested string says least: a bare
+//! `onnxruntime.dll` resolved off the search path is reported as the file the OS
+//! picked, not as the two words that were handed to it.
 
 use std::ffi::CStr;
 use std::fmt;
@@ -123,6 +130,138 @@ impl std::error::Error for LoadError {
     }
 }
 
+/// Where the path reported by [`Runtime::path`] came from.
+///
+/// The two cases stay distinguishable at run time on purpose. A loader that
+/// cannot say *which* file it mapped is the failure this crate exists to
+/// prevent, so "the OS told us" and "we are only repeating what we asked for"
+/// must never look alike to a caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathSource {
+    /// The operating system was asked which file backs the mapped image, and
+    /// answered. The path is absolute and names the file that is executing.
+    Os,
+    /// The operating system could not be asked, or refused to answer, so the
+    /// path is only the string that was handed to the loader. It may be a bare
+    /// library name that the OS resolved from somewhere else entirely.
+    Requested,
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::OsString;
+    use std::io;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    // Declared by hand rather than pulled in as a `windows-sys` dependency.
+    // `GetModuleFileNameW` is a kernel32 symbol, not an ONNX Runtime one, so
+    // this does not touch the invariant that every ORT entry point arrives
+    // through the vtable -- and a whole dependency tree to reach one stable
+    // Win32 call would be a poor trade. The signature is from <libloaderapi.h>:
+    //
+    //   DWORD GetModuleFileNameW(HMODULE hModule, LPWSTR lpFilename, DWORD nSize);
+    //
+    // `HMODULE` is a pointer-sized handle; `isize` is its representation here
+    // and is exactly what `libloading::os::windows::Library::into_raw` returns,
+    // so the two agree by construction rather than by coincidence.
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleFileNameW(module: isize, filename: *mut u16, size: u32) -> u32;
+    }
+
+    /// The longest path Windows can hand back, in UTF-16 code units: a
+    /// `\\?\`-prefixed path tops out at 32767 characters. The retry loop stops
+    /// growing here instead of doubling forever if the API ever misbehaves.
+    const MAX_WIDE_PATH: usize = 32768;
+
+    /// Ask Windows which file backs the image mapped at `module`.
+    ///
+    /// # Safety of the retry
+    ///
+    /// `GetModuleFileNameW` does **not** report how much room it needed. On a
+    /// short buffer it copies as much as fits, NUL-terminates inside the buffer,
+    /// returns `nSize`, and sets `ERROR_INSUFFICIENT_BUFFER`. Accepting that
+    /// return would silently hand back half a path -- a wrong answer dressed as
+    /// a right one, which is the one outcome this whole module exists to avoid.
+    /// So `len == cap` is treated as truncation and the buffer is grown.
+    pub(super) fn module_file_name(module: isize) -> io::Result<PathBuf> {
+        // MAX_PATH covers essentially every real install; growth is the rare case.
+        let mut cap = 260usize;
+        loop {
+            let mut buf = vec![0u16; cap];
+            // SAFETY: `module` is a live `HMODULE` -- the caller obtained it
+            // from `Library::into_raw` on a library that loaded successfully and
+            // has not been freed. `buf` is a writable allocation of exactly
+            // `cap` `u16`s and `cap` is what is passed as the size, so the call
+            // cannot write out of bounds. The return value is a length, not a
+            // pointer, so nothing is dereferenced here.
+            let len = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), cap as u32) } as usize;
+            if len == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if len < cap {
+                buf.truncate(len);
+                return Ok(PathBuf::from(OsString::from_wide(&buf)));
+            }
+            if cap >= MAX_WIDE_PATH {
+                return Err(io::Error::other(format!(
+                    "GetModuleFileNameW is still truncating at {} UTF-16 code units",
+                    cap
+                )));
+            }
+            cap = (cap * 2).min(MAX_WIDE_PATH);
+        }
+    }
+}
+
+/// Ask the OS which file it actually mapped, falling back to the requested name.
+///
+/// The `Library` goes in and comes back out because `libloading` exposes its
+/// raw handle only through a consuming `into_raw`. Nothing is unloaded in
+/// between: `into_raw` *forgets* the wrapper rather than calling `FreeLibrary`,
+/// and `from_raw` re-adopts the very same handle, so the image stays mapped
+/// across the round trip and the returned `Library` still owns it.
+#[cfg(windows)]
+fn resolve_loaded_path(library: Library, requested: &Path) -> (Library, PathBuf, PathSource) {
+    use libloading::os::windows::Library as WindowsLibrary;
+
+    let native: WindowsLibrary = library.into();
+    let handle = native.into_raw();
+    let resolved = win::module_file_name(handle);
+    // SAFETY: `handle` is exactly what `into_raw` returned for a library that
+    // loaded successfully and has not been freed -- `into_raw` forgets the
+    // wrapper instead of unloading, and nothing between there and here can free
+    // it. That is precisely the precondition `from_raw` documents.
+    let library = Library::from(unsafe { WindowsLibrary::from_raw(handle) });
+
+    match resolved {
+        Ok(path) => (library, path, PathSource::Os),
+        Err(e) => {
+            // Visible, not silent. Knowing less is better than not loading, so
+            // the load continues -- but "we do not know which file this is" must
+            // not read like an ordinary success, hence a line on stderr as well
+            // as the `PathSource::Requested` marker a caller can test.
+            eprintln!(
+                "warning: loaded {} but could not ask Windows which file it mapped ({}); \
+                 reporting the requested name instead",
+                requested.display(),
+                e
+            );
+            (library, requested.to_path_buf(), PathSource::Requested)
+        }
+    }
+}
+
+/// Non-Windows resolution is deferred by decision, not blocked: this project
+/// finishes Windows first. `dladdr`/`dlinfo` is the POSIX equivalent and belongs
+/// with the platform work. Until then the requested name is reported and
+/// **marked** as such, rather than being passed off as the resolved file.
+#[cfg(not(windows))]
+fn resolve_loaded_path(library: Library, requested: &Path) -> (Library, PathBuf, PathSource) {
+    (library, requested.to_path_buf(), PathSource::Requested)
+}
+
 /// A pointer to ONNX Runtime's own `OrtApi` vtable, living inside a loaded
 /// library image.
 ///
@@ -154,6 +293,7 @@ pub struct Runtime {
     api: ApiPtr,
     version: String,
     path: PathBuf,
+    path_source: PathSource,
     /// Held purely for its liveness effect: while this `Library` is alive the
     /// image stays mapped, which is the entire reason `api` is safe to
     /// dereference. Never read, hence the underscore. Declared last so that,
@@ -166,6 +306,9 @@ impl fmt::Debug for Runtime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Runtime")
             .field("path", &self.path)
+            // Printed, not hidden: a `Runtime` whose path is only what was asked
+            // for must not debug-print like one whose path the OS confirmed.
+            .field("path_source", &self.path_source)
             .field("version", &self.version)
             .finish_non_exhaustive()
     }
@@ -207,9 +350,27 @@ impl Runtime {
         &self.version
     }
 
-    /// The library file that was actually loaded.
+    /// The library file that was actually loaded, as reported by the OS.
+    ///
+    /// This is the file the process is executing, not the string that was asked
+    /// for. The two differ whenever the OS search path does the choosing -- a
+    /// bare `onnxruntime.dll` may be answered from `C:\Windows\System32`, from
+    /// the application directory, or from anywhere on `PATH` -- and that is the
+    /// case where "which runtime am I running?" is both hardest to answer and
+    /// most worth answering.
+    ///
+    /// If the OS could not be asked, this falls back to the requested string and
+    /// [`path_source`](Self::path_source) says so.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Whether [`path`](Self::path) is the OS's answer or merely the request.
+    ///
+    /// [`PathSource::Requested`] means the resolution failed and the path is a
+    /// best effort; it is never the normal outcome on Windows.
+    pub fn path_source(&self) -> PathSource {
+        self.path_source
     }
 
     /// Load a specific library file. Does not consult the environment.
@@ -230,9 +391,19 @@ impl Runtime {
         // linking against it would be. No Rust invariant is at stake here beyond
         // that; `Library::new` itself performs no unchecked reads.
         let library = unsafe { Library::new(path) }.map_err(|source| LoadError::Dlopen {
+            // The one error that keeps the REQUESTED string: nothing was mapped,
+            // so there is no file to name -- "what we asked for" is the whole
+            // fact being reported.
             path: path.to_path_buf(),
             source,
         })?;
+
+        // From here on, `path` is the file the OS says it mapped. Every error
+        // below therefore names the real file rather than the request, which is
+        // what turns "onnxruntime.dll serves C API v17" into a message that says
+        // WHICH onnxruntime.dll.
+        let (library, resolved, path_source) = resolve_loaded_path(library, path);
+        let path: &Path = &resolved;
 
         // SAFETY: the signature matches onnxruntime_c_api.h:
         //   ORT_EXPORT const OrtApiBase* ORT_API_CALL OrtGetApiBase(void) NO_EXCEPTION;
@@ -327,7 +498,8 @@ impl Runtime {
         Ok(Runtime {
             api: ApiPtr(api),
             version,
-            path: path.to_path_buf(),
+            path: resolved,
+            path_source,
             _library: library,
         })
     }
@@ -426,6 +598,22 @@ mod tests {
         }
     }
 
+    /// Do two paths name the same file on disk?
+    ///
+    /// Used instead of string equality because `path()` is now whatever the OS
+    /// reports, while the string that was *requested* may be any other spelling
+    /// of the same file -- mixed separators (Cargo's `[env]` `relative = true`
+    /// produces `D:\repo\third_party/runtime/...`), a different case, a `..`, a
+    /// symlink. The assertion being made is unchanged -- "this is the very file
+    /// we asked for" -- but it is now file identity rather than byte equality,
+    /// which is what those assertions always meant.
+    fn same_file(a: &Path, b: &Path) -> bool {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
     /// The floor is the whole point of this module, so it gets tested against a
     /// real runtime rather than a mock.
     ///
@@ -453,7 +641,17 @@ mod tests {
                     Some(ORT_API_VERSION),
                     "the downward probe must report the version the runtime actually serves"
                 );
-                assert_eq!(reported, path, "the error must name the file it refused");
+                assert!(
+                    reported.is_absolute(),
+                    "the error must name a RESOLVED file, not a bare candidate, got: {}",
+                    reported.display()
+                );
+                assert!(
+                    same_file(&reported, &path),
+                    "the error must name the file it refused; reported {}, asked for {}",
+                    reported.display(),
+                    path.display()
+                );
             }
             other => panic!("expected LoadError::ApiVersion, got {:?}", other),
         }
@@ -493,7 +691,60 @@ mod tests {
         let path = real_runtime_path();
         let rt = Runtime::load_with_api_version(&path, ORT_API_VERSION)
             .expect("the vendored runtime serves the compiled API version");
-        assert_eq!(rt.path(), path);
+        assert!(
+            same_file(rt.path(), &path),
+            "loaded a different file than requested; reported {}, asked for {}",
+            rt.path().display(),
+            path.display()
+        );
+        assert_eq!(
+            rt.path_source(),
+            PathSource::Os,
+            "the path must be the OS's answer, not a repeat of the request"
+        );
         assert!(rt.api().CreateEnv.is_some());
+    }
+
+    /// The mechanism behind [`Runtime::path`], tested without ONNX Runtime at
+    /// all: hand the OS a BARE library name, let it search, and check that what
+    /// comes back is the file it chose rather than the two words it was given.
+    ///
+    /// `kernel32.dll` is the ideal subject -- always present, always loadable,
+    /// never in the current directory, so the name genuinely has to be resolved
+    /// by the OS -- and it needs no environment variable, so this test runs even
+    /// on a machine with no ONNX Runtime.
+    #[test]
+    #[cfg(windows)]
+    fn a_bare_name_resolves_to_the_file_the_os_mapped() {
+        let bare = Path::new("kernel32.dll");
+        // SAFETY: `kernel32.dll` is already mapped into every Windows process
+        // before any Rust code runs, so this cannot execute a new initialiser;
+        // it only bumps a reference count on a system library.
+        let library = unsafe { Library::new(bare) }.expect("kernel32.dll must load on Windows");
+
+        let (_library, resolved, source) = resolve_loaded_path(library, bare);
+
+        assert_eq!(source, PathSource::Os, "the OS must have answered");
+        assert_ne!(resolved, bare, "the bare name must not be echoed back");
+        assert!(
+            resolved.is_absolute(),
+            "expected an absolute path, got: {}",
+            resolved.display()
+        );
+        assert!(
+            resolved.exists(),
+            "the resolved path must name a real file, got: {}",
+            resolved.display()
+        );
+        assert_eq!(
+            resolved
+                .file_name()
+                .expect("a resolved path has a file name")
+                .to_string_lossy()
+                .to_lowercase(),
+            "kernel32.dll",
+            "resolved the wrong file: {}",
+            resolved.display()
+        );
     }
 }
