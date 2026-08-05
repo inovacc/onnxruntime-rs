@@ -63,3 +63,67 @@ fn tensor_element_type_covers_the_variants_new_since_ort_1_8() {
     // float8e8m0, added in ONNX 1.21 - the highest variant in v1.28.
     assert_eq!(T::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E8M0.0, 26);
 }
+
+#[test]
+fn bindings_declare_no_linkable_functions() {
+    // Core design invariant: onnxruntime-sys has NO link-time dependency on ONNX
+    // Runtime, or on anything else. The only ORT entry point ever resolved by
+    // symbol is "OrtGetApiBase", and it is resolved dynamically at run time by
+    // src/loader.rs via a by-name libloading lookup -- never a linked extern. Every
+    // other ORT entry point arrives through a function-POINTER field on the OrtApi
+    // vtable it returns (e.g. SessionOptionsAppendExecutionProvider_V2), which is
+    // not a linkable symbol (`Option<unsafe extern "system" fn(...)>`, a struct
+    // field, not an `extern` block) and must not trip this check. So the generated
+    // bindings must declare zero linkable free functions: no
+    // `extern "C" { ... }` / `unsafe extern "C" { ... }` / `extern "system" { ... }`
+    // block containing a function declaration, of any kind. Before this test and its
+    // build.rs fix, bindgen silently emitted 5 real ORT free functions this way
+    // (OrtSessionOptionsAppendExecutionProvider_{CUDA,ROCM,MIGraphX,Dnnl,Tensorrt})
+    // plus ~379 transitively-pulled Windows CRT functions (malloc, atoi, ...) that
+    // this crate never calls -- both are the exact link-vs-load split that let the
+    // pre-1.28 crate link ORT 1.8.1 while silently executing the system's ORT 1.17
+    // DLL at run time.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/generated/windows/x86_64/bindings.rs");
+    let src = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
+
+    let is_extern_block_opener = |line: &str| {
+        let line = line.strip_prefix("unsafe ").unwrap_or(line);
+        (line.starts_with("extern \"C\"") || line.starts_with("extern \"system\""))
+            && line.ends_with('{')
+    };
+
+    let mut linkable_functions = Vec::new();
+    let mut in_extern_block = false;
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if !in_extern_block && is_extern_block_opener(trimmed) {
+            in_extern_block = true;
+        } else if in_extern_block {
+            if trimmed == "}" {
+                in_extern_block = false;
+            } else if let Some(rest) = trimmed.strip_prefix("pub fn ") {
+                let name = rest.split(['(', '<']).next().unwrap_or(rest);
+                linkable_functions.push(name.to_string());
+            }
+        }
+    }
+
+    let sample_len = linkable_functions.len().min(10);
+    assert!(
+        linkable_functions.is_empty(),
+        "generated bindings declare {} linkable extern function(s), e.g. {:?}: this \
+         crate must have ZERO link-time dependency on anything -- only \
+         \"OrtGetApiBase\" is ever resolved, and only dynamically by name via \
+         libloading (src/loader.rs); every other ORT entry point is a function-pointer \
+         FIELD on the OrtApi vtable, not a linked symbol. A linkable extern function \
+         here -- whether ORT-specific or, like the Windows CRT noise this test was \
+         written against, unrelated to ORT -- reintroduces the exact link-vs-load \
+         split this design exists to remove (the pre-1.28 crate linked ORT 1.8.1 while \
+         silently executing the system's ORT 1.17 DLL). Fix in build.rs by widening \
+         .blocklist_function(...) (it accepts a regex) to cover it, then regenerate.",
+        linkable_functions.len(),
+        &linkable_functions[..sample_len],
+    );
+}

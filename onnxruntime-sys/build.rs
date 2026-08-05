@@ -55,9 +55,21 @@ fn generate_bindings(include_dir: &Path) {
             is_bitfield: false,
             is_global: false,
         })
-        // Resolved dynamically by src/loader.rs. Emitting a link-time extern for it
-        // would reintroduce the link-vs-load split this design exists to remove.
-        .blocklist_function("OrtGetApiBase")
+        // This crate has NO link-time dependency on ONNX Runtime, full stop. Every
+        // real ORT entry point is a function-POINTER field on the OrtApi vtable
+        // (Option<unsafe extern "system" fn(...)>, e.g. SessionOptionsAppendExecutionProvider_V2)
+        // which blocklist_function does not touch, and OrtApi itself is obtained at
+        // run time by src/loader.rs via a single by-name libloading lookup of
+        // "OrtGetApiBase" -- never a linked extern. So no free function belongs in
+        // these bindings at all: not OrtGetApiBase, not the legacy
+        // OrtSessionOptionsAppendExecutionProvider_{CUDA,ROCM,MIGraphX,Dnnl,Tensorrt}
+        // appenders (onnxruntime_c_api.h ~8637-8675), and not the ~379 Windows CRT
+        // symbols (malloc, atoi, ...) that bindgen otherwise pulls in transitively
+        // while parsing system headers and that this crate never calls. Any of these
+        // showing up as a linkable extern would reintroduce the exact link-vs-load
+        // split this design exists to remove. Enforced by
+        // onnxruntime-sys/tests/bindings_shape.rs::bindings_declare_no_linkable_functions.
+        .blocklist_function(".*")
         .layout_tests(true)
         .formatter(bindgen::Formatter::Rustfmt)
         .generate()
