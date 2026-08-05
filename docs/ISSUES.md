@@ -1,116 +1,73 @@
 # Issues
 
-<!-- rev:002 (RFC 3339) 2026-08-05T18:42:17Z -->
+<!-- rev:003 (RFC 3339) 2026-08-05T19:05:05Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
 
 ---
 
-## ISS-001 — `Runtime::path()` reports the *requested* name, not the resolved file, when the OS search path wins
+## ISS-001 — *(moved)*
 
-**Status:** RESOLVED — fixed in Task 3 fix pass 1 (see *Resolution* below)
-**Area:** `onnxruntime-sys/src/loader.rs`
-**Found:** Task 3 (dynamic loader), while observing the `ORT_DYLIB_PATH`-points-at-nothing path
-**Resolved:** Task 3 fix pass 1
+Formerly *"`Runtime::path()` reports the requested name, not the resolved file,
+when the OS search path wins"*. That was a **defect**, not a limitation: the
+project's invariant is that the loader reports exactly which file it loaded, and
+on the bare-name path it did not. Filed in the wrong ledger, and moved in fix
+pass 2 to `docs/BUGS.md` as **BUG-001** (resolved in `7ab0ffc`), with its full
+record intact.
 
-### What happens
-
-The loader tries candidates in order: `ORT_DYLIB_PATH`, then the platform's bare
-library name (`onnxruntime.dll` on Windows). It records the candidate string it
-handed to the OS as `Runtime::path()`.
-
-When the first candidate wins, that string is a full path and `path()` names the
-exact file — which is the behaviour the design requires.
-
-When the **bare name** wins, the OS loader performs its own search and may load a
-file from anywhere on the search path. `path()` then reports only
-`"onnxruntime.dll"`, and a `LoadError` raised against that candidate says
-`onnxruntime.dll serves ONNX Runtime C API v17, ...` without saying *which*
-`onnxruntime.dll`.
-
-This was observed for real on the development machine: with `ORT_DYLIB_PATH` set
-to a nonexistent file, the bare-name fallback resolved to
-`C:\WINDOWS\system32\onnxruntime.dll` (ONNX Runtime 1.17.1) — precisely the DLL
-whose silent substitution this crate's dynamic-loading design exists to prevent.
-
-### Why it is not (yet) a correctness problem
-
-The **API-version floor caught it.** The 1.17.1 runtime was refused, loudly, with
-the version it does serve:
-
-```
-onnxruntime.dll serves ONNX Runtime C API v17, but this build requires v28.
-Install an ONNX Runtime that serves C API v28 or newer.
-```
-
-So the wrong runtime cannot be *executed*. What is missing is only the last mile
-of diagnosis: the message tells you the version, not the file path.
-
-### Why it was deferred at the time
-
-Recovering the resolved path requires asking the OS which file it picked —
-`GetModuleFileNameW` on the module handle, on Windows. That needs either a new
-dependency (`windows-sys`) or a hand-written `extern "system"` block, and a way
-to reach `libloading`'s raw handle. Both are worth doing deliberately rather than
-as a side effect of the loader task.
-
-### Fix sketch
-
-After a successful `Library::new`, convert to `libloading::os::windows::Library`
-to obtain the `HMODULE`, call `GetModuleFileNameW`, and store the returned path
-as `Runtime::path()` instead of the candidate string. The candidate string stays
-in `LoadError::NotFound { tried }`, where "what we asked for" is the useful fact.
-
-### Workaround (while it was open)
-
-Set `ORT_DYLIB_PATH` explicitly. It is the first candidate, and when it is used
-`path()` is exact.
+The number is retired rather than reused, so that anything still referring to
+ISS-001 lands here and is redirected.
 
 ---
 
-### Resolution
+## ISS-002 — the bare-name fallback inherits the Windows DLL search order, so a planted DLL beside the executable wins
 
-Fixed as sketched, with one deliberate widening: the resolution happens for
-**every** load, not only for the bare-name candidate, and it happens *before* any
-error is raised. A relative `ORT_DYLIB_PATH`, a symlink, or a `..` in the path is
-just as capable of hiding which file is executing as a bare name is, and the
-messages that matter most are the failures.
+**Status:** OPEN — accepted, intended default
+**Area:** `onnxruntime-sys/src/loader.rs` (the bare-name candidate in `candidates()`)
+**Found:** Task 3 fix pass 2 review
+**Applies to:** Windows (the equivalent exists on other platforms via `RPATH`/`LD_LIBRARY_PATH`; those are deferred by decision — Windows first)
 
-What changed in `onnxruntime-sys/src/loader.rs`:
+### What it is
 
-- `resolve_loaded_path` runs immediately after `Library::new` succeeds. On
-  Windows it takes the `HMODULE` out of `libloading::os::windows::Library` and
-  calls `GetModuleFileNameW`, growing the buffer on truncation (the API returns
-  `nSize` and sets `ERROR_INSUFFICIENT_BUFFER` instead of reporting the size it
-  needs, so a single fixed buffer would silently return half a path).
-  `GetModuleFileNameW` is declared in a hand-written `extern "system"` block —
-  it is a kernel32 symbol, not an ONNX Runtime one, so no `windows-sys`
-  dependency was added and the "one ORT symbol by name" invariant is untouched.
-- `Runtime::path()` and `LoadError::{MissingSymbol, NullApiBase, ApiVersion}`
-  now carry that resolved file. `LoadError::Dlopen` still carries the requested
-  string, because nothing was mapped and the request is the whole fact.
-- If the OS query fails, the load still succeeds with the requested name —
-  knowing less beats not loading — but the fallback is **visible**, not silent:
-  `Runtime::path_source()` returns `PathSource::Requested` instead of
-  `PathSource::Os`, `Debug` prints it, and a warning goes to stderr.
-- Non-Windows resolution is deferred by decision (Windows first). Those targets
-  report `PathSource::Requested`, which is honest rather than misleading.
+When `ORT_DYLIB_PATH` is not set, the loader's second and last candidate is the
+bare platform name — `onnxruntime.dll` on Windows — handed straight to the OS
+loader. Resolution is then entirely the operating system's, and the standard
+Windows search order puts **the directory of the running executable ahead of
+`System32`**. An attacker (or an accident) that places an `onnxruntime.dll` next
+to the binary wins the search, and the process loads that file.
 
-The observation that opened this issue now reads:
+The C API version floor does **not** defend against this. The floor rejects a
+runtime that is too *old*; it says nothing about a runtime that is hostile,
+patched, or merely wrong while still serving C API v28 or newer. A current,
+malicious DLL clears the floor exactly as a legitimate one does.
 
-```
-C:\WINDOWS\SYSTEM32\onnxruntime.dll serves ONNX Runtime C API v17, but this
-build requires v28. Install an ONNX Runtime that serves C API v28 or newer.
-```
+### Why it is accepted rather than fixed
 
-instead of naming only `onnxruntime.dll`.
+Deferring to the OS search path *is* the point of the bare-name candidate: it is
+what lets a normal installation work with no configuration, and it is how every
+other consumer of ONNX Runtime on Windows behaves. Replacing it with a hard-coded
+absolute location would break the ordinary case to defend a threat model in which
+the attacker can already write into the application's own directory — at which
+point the executable itself is writable too, and the DLL is not the weak link.
 
-Covered by two tests, each proven able to fail against the pre-fix behaviour:
+This is therefore a property of the deployment, not a bug in the loader.
 
-- `loader::tests::a_bare_name_resolves_to_the_file_the_os_mapped` — the
-  mechanism, using `kernel32.dll`, so it needs no ONNX Runtime at all.
-- `tests/loader.rs::a_bare_library_name_reports_the_file_the_os_resolved` — the
-  end-to-end property through `Runtime::path()`, staging a copy of the runtime
-  next to the test binary so bare-name resolution is deterministic rather than
-  at the mercy of what a given machine has installed.
+### Mitigation
+
+**Set `ORT_DYLIB_PATH` explicitly.** Since fix pass 2 it is authoritative: if it
+is set and non-empty, the named file is the only candidate tried, and if it will
+not load the loader fails naming that path rather than falling back to an OS
+search. Naming a file and then silently loading a different one is the exact
+failure this crate exists to prevent, so an explicit request that cannot be
+honoured is an error, not an invitation to guess.
+
+`Runtime::load_from` gives the same guarantee programmatically, and
+`Runtime::path()` always reports the file the OS says it mapped (BUG-001), so a
+substitution that does happen is at least visible in logs rather than silent.
+
+Beyond this crate, the usual Windows-side defences apply and are the deployer's
+call, not the library's: ship the runtime in a directory only administrators can
+write to, sign the DLL and verify it, or link the application with
+`/DEPENDENTLOADFLAG` / call `SetDefaultDllDirectories` to narrow the search order
+process-wide.
