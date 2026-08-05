@@ -2,7 +2,12 @@
 
 **Date:** 2026-08-05
 **Repo:** `inovacc/onnxruntime-rs` (fork of `nbigaouette/onnxruntime-rs`)
-**Status:** approved design, pending implementation plan
+**Status:** approved design. **Plan 1 (`onnxruntime-sys` 1.28 foundation) is implemented** on
+branch `feat/ort-1.28-foundation` — see
+`docs/superpowers/plans/2026-08-05-onnxruntime-sys-1280-foundation.md`, whose steps are checked
+off. **Plan 2 (rebuild of the safe `onnxruntime` crate) is not started**; that crate remains
+workspace-`exclude`d and does not compile. Plans 3 (execution providers) and 4 (IoBinding, f16)
+are likewise not started. Section 12 is amended below.
 
 ---
 
@@ -427,3 +432,18 @@ Linux and macOS are **deferred by decision** (Windows-first), not blocked.
 
 Publishing to crates.io is forbidden without explicit per-publish confirmation; both crates
 carry `publish = false` until that changes.
+
+### 12.1 Scope amendment — recorded after Plan 1 shipped
+
+Plan 1 added three things this section listed as out of scope. They are recorded here rather
+than left as a contradiction; each was added *because* the crate reached the end-to-end bar the
+rule defers them until, not before it.
+
+| Added | Where | Why it was taken in scope anyway |
+|---|---|---|
+| **Toolchain pin** | `rust-toolchain.toml` (1.96.0, `rustfmt`/`clippy`, `x86_64-pc-windows-msvc`) | This crate's job is exact ABI layout. `size_of::<OrtApi>() == 424 * 8` is asserted against a struct rustc lays out, and rustfmt/clippy output is version-sensitive. Unpinned, the recorded results would drift silently and mean nothing on a rerun. The pin is a measurement prerequisite here, not release scaffolding. |
+| **Formatter/lint scaffolding** | `[workspace.lints.rust]` / `[workspace.lints.clippy]` in `Cargo.toml:36-48` | Two lints only, both at `deny`: `unsafe_op_in_unsafe_fn` and `undocumented_unsafe_blocks`. A crate that exists to be read as a reference for unsafe FFI has to hold itself to the rule it is demonstrating, and with no CI nothing else backstops a `warn`. |
+| **Doc tree** | `docs/BUGS.md`, `docs/ISSUES.md`, `docs/BACKLOG.md` | Findings are committed when found. The alternative was a gitignored scratch ledger, which evaporates on merge — which is exactly what happened to the deferred Minor findings until `docs/BACKLOG.md` was created. |
+
+Still out of scope and untouched: CI, release workflow, version bumps, changelog entries, tags,
+packaging, publishing, badges, LICENSE changes.

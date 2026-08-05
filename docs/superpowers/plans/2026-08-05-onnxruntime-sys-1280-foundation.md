@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+**Status:** EXECUTED on branch `feat/ort-1.28-foundation`. All five tasks were implemented and every step below is checked off; the build/test/clippy/fmt/audit results recorded on that branch are machine results, not a verdict that the crate is correct — that call is the human's. Deferred findings from the review of this work are in `docs/BACKLOG.md`.
+
 **Goal:** Make `onnxruntime-sys` bind ONNX Runtime 1.28.0 correctly and load it dynamically, ending with a raw-FFI path that provably creates a session against a 1.28 runtime we control.
 
 **Architecture:** Headers come from the pinned `third_party/onnxruntime` submodule (v1.28.0) instead of from a downloaded archive, so binding generation has a fixed, version-controlled ground truth. Bindings are regenerated with bindgen 0.72 using **newtype** enums so no C value can ever become an invalid Rust discriminant. The runtime `.dll` is resolved and loaded at run time via `libloading` — only `OrtGetApiBase` is looked up by symbol; all 424 other entry points arrive through the `OrtApi` vtable it returns.
@@ -57,7 +59,7 @@
 - Consumes: nothing.
 - Produces: an extracted ORT 1.28.0 tree at `third_party/runtime/onnxruntime-win-x64-1.28.0/`, whose `lib/onnxruntime.dll` every later task loads via the `ORT_DYLIB_PATH` environment variable.
 
-- [ ] **Step 1: Scope the workspace to `-sys` only**
+- [x] **Step 1: Scope the workspace to `-sys` only**
 
 Replace the whole of `Cargo.toml`:
 
@@ -74,7 +76,7 @@ exclude = [
 ]
 ```
 
-- [ ] **Step 2: Verify the workspace still builds**
+- [x] **Step 2: Verify the workspace still builds**
 
 Write `.scripts/01-B_check_workspace_scope.ps1`:
 
@@ -90,7 +92,7 @@ cargo metadata --format-version 1 --no-deps | ConvertFrom-Json |
 Run: `pwsh -NoProfile -File .scripts\01-B_check_workspace_scope.ps1`
 Expected: `BUILD EXIT: 0` and exactly one line `member: onnxruntime-sys`.
 
-- [ ] **Step 3: Write the runtime fetch script**
+- [x] **Step 3: Write the runtime fetch script**
 
 Create `.scripts/00-B_fetch_ort_runtime.ps1`:
 
@@ -143,7 +145,7 @@ Write-Output 'Set this for every later task:'
 Write-Output "  `$env:ORT_DYLIB_PATH = '$((Resolve-Path $dll).Path)'"
 ```
 
-- [ ] **Step 4: Run it and pin the checksum**
+- [x] **Step 4: Run it and pin the checksum**
 
 Run: `pwsh -NoProfile -File .scripts\00-B_fetch_ort_runtime.ps1`
 Expected: a `SHA-256:` line, then `DLL :` pointing at
@@ -153,7 +155,7 @@ Expected: a `SHA-256:` line, then `DLL :` pointing at
 Then edit `.scripts/00-B_fetch_ort_runtime.ps1` and paste the printed hash into
 `$EXPECTED_SHA256`. Re-run it; it must now print the hash and not warn.
 
-- [ ] **Step 5: Ignore the fetched runtime**
+- [x] **Step 5: Ignore the fetched runtime**
 
 Append to `.gitignore`:
 
@@ -162,7 +164,7 @@ Append to `.gitignore`:
 /third_party/runtime/
 ```
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add Cargo.toml .gitignore
@@ -192,7 +194,7 @@ Adds resolver = \"2\", which a virtual workspace requires from edition 2021."
   newtype enums such as `ONNXTensorElementDataType(pub i32)` with associated constants.
   `OrtGetApiBase` is deliberately **absent** — Task 3 resolves it dynamically.
 
-- [ ] **Step 1: Write the failing shape test**
+- [x] **Step 1: Write the failing shape test**
 
 Create `onnxruntime-sys/tests/bindings_shape.rs`:
 
@@ -264,14 +266,14 @@ fn tensor_element_type_covers_the_variants_new_since_ort_1_8() {
 }
 ```
 
-- [ ] **Step 2: Run it to verify it fails**
+- [x] **Step 2: Run it to verify it fails**
 
 Run: `cargo test -p onnxruntime-sys --test bindings_shape`
 Expected: FAIL. Before regeneration the crate has `ORT_API_VERSION = 8`, `size_of::<OrtApi>() == 1360`,
 and `ONNXTensorElementDataType` is a Rust `enum`, so the newtype construction is a compile error.
 This is the falsification step — record that it fails.
 
-- [ ] **Step 3: Update the manifest**
+- [x] **Step 3: Update the manifest**
 
 Replace lines 17-36 of `onnxruntime-sys/Cargo.toml`:
 
@@ -307,7 +309,7 @@ links = "onnxruntime"
 publish = false
 ```
 
-- [ ] **Step 4: Point wrapper.h at the pinned header**
+- [x] **Step 4: Point wrapper.h at the pinned header**
 
 Replace `onnxruntime-sys/wrapper.h` entirely:
 
@@ -318,7 +320,7 @@ Replace `onnxruntime-sys/wrapper.h` entirely:
 #include "onnxruntime_c_api.h"
 ```
 
-- [ ] **Step 5: Rewrite build.rs**
+- [x] **Step 5: Rewrite build.rs**
 
 Replace `onnxruntime-sys/build.rs` entirely:
 
@@ -404,7 +406,7 @@ fn generate_bindings(include_dir: &Path) {
 Note: `size_t_is_usize` is intentionally not called. Since bindgen 0.65 `size_t` maps to `usize`
 by default, and the layout tests in Step 1 will fail loudly if that assumption is ever wrong.
 
-- [ ] **Step 6: Drop the dead platform dispatch arms**
+- [x] **Step 6: Drop the dead platform dispatch arms**
 
 Replace `onnxruntime-sys/src/generated/bindings.rs` entirely:
 
@@ -430,7 +432,7 @@ compile_error!(
 The `compile_error!` replaces today's silent failure mode, where an unsupported target compiled
 to an empty module and produced a flood of missing-symbol errors instead of an actionable message.
 
-- [ ] **Step 7: Delete the dead binding trees**
+- [x] **Step 7: Delete the dead binding trees**
 
 Write `.scripts/02-B_drop_dead_bindings.ps1`:
 
@@ -454,7 +456,7 @@ git status --short
 Run: `pwsh -NoProfile -File .scripts\02-B_drop_dead_bindings.ps1`
 Expected: both paths reported removed, and `git status --short` shows the deletions staged.
 
-- [ ] **Step 8: Regenerate**
+- [x] **Step 8: Regenerate**
 
 Write `.scripts/03-B_regenerate_bindings.ps1`:
 
@@ -475,19 +477,19 @@ Run: `pwsh -NoProfile -File .scripts\03-B_regenerate_bindings.ps1`
 Expected: `REGEN EXIT: 0`, a banner naming bindgen 0.72.1, and an `ORT_API_VERSION` line
 showing `28`.
 
-- [ ] **Step 9: Run the shape test to verify it passes**
+- [x] **Step 9: Run the shape test to verify it passes**
 
 Run: `cargo test -p onnxruntime-sys --test bindings_shape`
 Expected: PASS, 5 tests.
 
-- [ ] **Step 10: Verify the test suite compiles at all**
+- [x] **Step 10: Verify the test suite compiles at all**
 
 This is the regression for the 243 `deref_nullptr` errors that have blocked `cargo test` for years.
 
 Run: `cargo test -p onnxruntime-sys --no-run`
 Expected: exit 0. Previously exit 101.
 
-- [ ] **Step 11: Commit**
+- [x] **Step 11: Commit**
 
 ```bash
 git add onnxruntime-sys/Cargo.toml onnxruntime-sys/build.rs onnxruntime-sys/wrapper.h \
@@ -533,7 +535,7 @@ cargo test -p onnxruntime-sys --no-run now exits 0 (was 101, 243 deref_nullptr).
     `MissingSymbol { path: PathBuf, symbol: &'static str }`,
     `ApiVersion { required: u32, available: Option<u32> }`, `NullApiBase`
 
-- [ ] **Step 1: Write the failing loader test**
+- [x] **Step 1: Write the failing loader test**
 
 Create `onnxruntime-sys/tests/loader.rs`:
 
@@ -600,12 +602,12 @@ fn missing_library_reports_every_path_it_tried() {
 }
 ```
 
-- [ ] **Step 2: Run it to verify it fails**
+- [x] **Step 2: Run it to verify it fails**
 
 Run: `cargo test -p onnxruntime-sys --test loader`
 Expected: FAIL to compile — `onnxruntime_sys::loader` does not exist yet.
 
-- [ ] **Step 3: Write the loader**
+- [x] **Step 3: Write the loader**
 
 Create `onnxruntime-sys/src/loader.rs`:
 
@@ -844,7 +846,7 @@ pub fn runtime() -> Result<&'static Runtime, LoadError> {
 }
 ```
 
-- [ ] **Step 4: Wire it into the crate root**
+- [x] **Step 4: Wire it into the crate root**
 
 Replace `onnxruntime-sys/src/lib.rs` entirely:
 
@@ -869,7 +871,7 @@ pub use loader::{runtime, LoadError, Runtime, ORT_DYLIB_PATH_ENV};
 The `OnnxEnumInt` alias is deleted: with newtype enums the discriminant type is carried by the
 generated newtype itself, so a hand-maintained per-OS integer alias is no longer meaningful.
 
-- [ ] **Step 5: Run the loader test to verify it passes**
+- [x] **Step 5: Run the loader test to verify it passes**
 
 Write `.scripts/04-B_test_loader.ps1`:
 
@@ -886,7 +888,7 @@ Write-Output "EXIT: $LASTEXITCODE"
 Run: `pwsh -NoProfile -File .scripts\04-B_test_loader.ps1`
 Expected: `EXIT: 0`, 4 tests passing.
 
-- [ ] **Step 6: Commit**
+- [x] **Step 6: Commit**
 
 ```bash
 git add onnxruntime-sys/src/loader.rs onnxruntime-sys/src/lib.rs onnxruntime-sys/tests/loader.rs
@@ -915,7 +917,7 @@ LoadError names every path tried, so a resolution failure says where it looked."
 - Consumes: `loader::runtime()` from Task 3, and the generated `OrtApi` from Task 2.
 - Produces: nothing consumed by later tasks. This is the proof-of-life gate.
 
-- [ ] **Step 1: Write the failing end-to-end test**
+- [x] **Step 1: Write the failing end-to-end test**
 
 Create `onnxruntime-sys/tests/session_smoke.rs`:
 
@@ -1056,7 +1058,7 @@ fn creates_a_session_and_introspects_upsample_onnx() {
 }
 ```
 
-- [ ] **Step 2: Run it to verify it fails before the runtime is present**
+- [x] **Step 2: Run it to verify it fails before the runtime is present**
 
 Write `.scripts/05-B_smoke_without_runtime.ps1`:
 
@@ -1072,7 +1074,7 @@ Run: `pwsh -NoProfile -File .scripts\05-B_smoke_without_runtime.ps1`
 Expected: non-zero exit, and the failure message names `Z:\nonexistent\onnxruntime.dll`.
 This proves the test actually depends on the runtime rather than passing vacuously.
 
-- [ ] **Step 3: Run it against the real 1.28 runtime**
+- [x] **Step 3: Run it against the real 1.28 runtime**
 
 Write `.scripts/06-B_smoke_with_runtime.ps1`:
 
@@ -1093,7 +1095,7 @@ Expected: `EXIT: 0`, and stderr showing
 The loaded path is the whole point: the previous implementation printed the same model
 introspection while running against `C:\WINDOWS\System32\onnxruntime.dll` version 1.17.
 
-- [ ] **Step 4: Commit**
+- [x] **Step 4: Commit**
 
 ```bash
 git add onnxruntime-sys/tests/session_smoke.rs
@@ -1120,7 +1122,7 @@ fails and names that path, so it cannot pass vacuously."
 - Consumes: a green `-sys` crate from Tasks 2-4.
 - Produces: nothing new in code. Establishes the edition and MSRV Plan 2 builds on.
 
-- [ ] **Step 1: Move to edition 2021 and add workspace tables**
+- [x] **Step 1: Move to edition 2021 and add workspace tables**
 
 Replace `Cargo.toml`:
 
@@ -1152,7 +1154,7 @@ unsafe_op_in_unsafe_fn = "warn"
 undocumented_unsafe_blocks = "warn"
 ```
 
-- [ ] **Step 2: Point the member manifest at the workspace tables**
+- [x] **Step 2: Point the member manifest at the workspace tables**
 
 In `onnxruntime-sys/Cargo.toml`, replace the `[package]` block's `edition` line and the
 dependency versions:
@@ -1185,7 +1187,7 @@ libloading.workspace = true
 bindgen = { workspace = true, optional = true }
 ```
 
-- [ ] **Step 3: Pin the toolchain**
+- [x] **Step 3: Pin the toolchain**
 
 Create `rust-toolchain.toml`:
 
@@ -1196,7 +1198,7 @@ components = ["rustfmt", "clippy"]
 targets = ["x86_64-pc-windows-msvc"]
 ```
 
-- [ ] **Step 4: Verify edition 2021 builds and tests clean**
+- [x] **Step 4: Verify edition 2021 builds and tests clean**
 
 Write `.scripts/07-B_verify_edition_and_audit.ps1`:
 
@@ -1238,7 +1240,7 @@ Expected: `BUILD EXIT: 0`, `TEST EXIT: 0`, `FMT EXIT: 0`, and `AUDIT EXIT: 0`.
 only through the `zip 0.5` build dependency that Task 2 removed. If audit still reports it, the
 old dependency is still resolving; check `Cargo.lock`.
 
-- [ ] **Step 5: Commit the lockfile and the migration**
+- [x] **Step 5: Commit the lockfile and the migration**
 
 `Cargo.lock` has never been tracked, and `cargo audit` reads exactly that file — so an untracked
 lockfile means the audit result is not reproducible.
@@ -1259,7 +1261,7 @@ binding regeneration) and RUSTSEC-2025-0055 (tracing-subscriber 0.2.25,
 a dependency of the excluded safe crate)."
 ```
 
-- [ ] **Step 6: Attempt edition 2024**
+- [x] **Step 6: Attempt edition 2024**
 
 Edition 2024 was previously blocked only by 1315 `extern "C" {` blocks in bindgen-0.59-generated
 files. Those files are gone. Change `edition` in `[workspace.package]` to `"2024"` and
@@ -1309,6 +1311,9 @@ IoBinding and f16 decoding (Plan 4), Linux/macOS (deferred, Windows-first), and 
 - **Never re-add a `cargo:rustc-link-lib` line to `build.rs`.** The whole design rests on there
   being no link-time dependency on ONNX Runtime.
 - **Every `unsafe` block needs a `// SAFETY:` comment** — `undocumented_unsafe_blocks` is set to
-  warn in `[workspace.lints.clippy]`, and this crate is meant to read as a reference.
+  **`deny`** in `[workspace.lints.clippy]` (`Cargo.toml:48`; this plan's Task 5 fix pass escalated
+  it from `warn`, because nothing else in this repo turns a warning into a failure), and this
+  crate is meant to read as a reference. `unsafe_op_in_unsafe_fn` is `deny` alongside it
+  (`Cargo.toml:42`).
 - If a newtype enum makes a match awkward, that friction is the point: it is the compiler telling
   you a future runtime could return a value you have not handled.
