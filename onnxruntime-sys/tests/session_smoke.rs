@@ -20,12 +20,19 @@
 //! `CreateSessionOptions`, `CreateSession` and `SessionGetInput/OutputCount` sit
 //! at low, stable `OrtApi` vtable offsets that did not move between 1.8 and
 //! 1.17 -- which is precisely why the broken configuration produced
-//! correct-looking introspection. Metadata alone therefore cannot tell the
-//! broken configuration from the fixed one. The second test below is the one
-//! that can: `OrtMemoryInfo`, `OrtValue`, `CreateTensorWithDataAsOrtValue`, the
-//! tensor element-type mapping, shape arrays and `Run` live far down a vtable
-//! that is now 424 entries deep, and they are where version drift actually
-//! shows.
+//! correct-looking introspection. What actually refuses a downlevel runtime is
+//! the loader's own API-version floor, inside `sys::runtime()`, and it does so
+//! before either test body below ever runs -- so neither test can claim credit
+//! for that refusal.
+//!
+//! What the second test below adds is coverage, not discrimination: it reaches
+//! `OrtMemoryInfo`, `OrtValue`, `CreateTensorWithDataAsOrtValue`, the tensor
+//! element-type mapping, shape arrays and `Run`, which live far down a vtable
+//! that is now 424 entries deep and that metadata-only calls never touch. With
+//! the loader's floor in place, no downlevel runtime can reach these calls at
+//! all, so this test cannot demonstrate that its deep-vtable surface is what
+//! would have caught a runtime like 1.17 specifically -- that discrimination is
+//! not falsifiable in this repo.
 //!
 //! Requires `ORT_DYLIB_PATH`. The repo's `.cargo/config.toml` already points it
 //! at the copy fetched by `.scripts/00-B_fetch_ort_runtime.ps1`, so
@@ -438,10 +445,14 @@ fn runs_upsample_onnx_and_replicates_each_input_element_2x2() {
     let mut in_name: *mut c_char = ptr::null_mut();
     let mut out_name: *mut c_char = ptr::null_mut();
     // SAFETY: `alloc` was just asserted non-null and belongs to ORT, so both
-    // calls may allocate through it. Index 0 is in range for a model that the
-    // sibling test measures as having exactly one input and one output. Each
-    // call writes a NUL-terminated UTF-8 string, allocated by `alloc` and owned
-    // by us, into its out-parameter.
+    // calls may allocate through it. Index 0 does not need to be proven in
+    // range here: `SessionGetInputName` / `SessionGetOutputName` bounds-check
+    // the index themselves and, on an out-of-range value, return a non-null
+    // `OrtStatus` that `check` turns into a panic before any out-parameter is
+    // touched -- so a wrong index is a defined, checked failure in this test,
+    // not a soundness hole, and this justification does not rest on what a
+    // different `#[test]` measured. Each call writes a NUL-terminated UTF-8
+    // string, allocated by `alloc` and owned by us, into its out-parameter.
     unsafe {
         let status =
             (api.SessionGetInputName
@@ -607,6 +618,13 @@ fn runs_upsample_onnx_and_replicates_each_input_element_2x2() {
         check(api, status, "GetTensorShapeElementCount");
     }
     assert_eq!(n_dims, 4, "an NHWC output has four dimensions");
+    assert_eq!(
+        elem,
+        sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        "the output element type must be FLOAT; anything else means the element \
+         type mapping in the bindings disagrees with the runtime"
+    );
+    assert_eq!(n_elems, EXPECTED_OUTPUT.len());
 
     let mut dims = vec![0i64; n_dims];
     // SAFETY: `info` is live; `dims` has exactly `n_dims` elements, which is
@@ -619,6 +637,11 @@ fn runs_upsample_onnx_and_replicates_each_input_element_2x2() {
         );
         check(api, status, "GetDimensions");
     }
+    assert_eq!(
+        dims,
+        [1i64, 4, 4, 3],
+        "a nearest-neighbour 2x upsample of NHWC [1, 2, 2, 3] is [1, 4, 4, 3]"
+    );
 
     // --- the output's contents ---
     let mut raw: *mut c_void = ptr::null_mut();
@@ -636,29 +659,19 @@ fn runs_upsample_onnx_and_replicates_each_input_element_2x2() {
         "GetTensorMutableData reported success but returned null"
     );
 
-    // SAFETY: `raw` points at `n_elems` contiguous elements of the type just
-    // asserted to be `f32` (checked below before this slice is compared, and
-    // `n_elems` is ORT's own element count for this tensor). The storage
-    // belongs to `out_val`, which is still alive here, and is copied into an
-    // owned `Vec` before anything is released.
+    // SAFETY: `raw` points at `n_elems` contiguous elements of type `f32`.
+    // `elem` was asserted above, before this call, to equal
+    // `ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT`, and `n_elems` was asserted above,
+    // also before this call, to equal `EXPECTED_OUTPUT.len()` -- both
+    // preconditions this slice assumes are already established, not checked
+    // afterwards. The storage belongs to `out_val`, which is still alive here,
+    // and is copied into an owned `Vec` before anything is released.
     let out_data: Vec<f32> =
         unsafe { std::slice::from_raw_parts(raw.cast::<f32>(), n_elems).to_vec() };
 
     eprintln!("input  {:?} shape {:?}", input, in_shape);
     eprintln!("output {:?} shape {:?}", out_data, dims);
 
-    assert_eq!(
-        elem,
-        sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-        "the output element type must be FLOAT; anything else means the element \
-         type mapping in the bindings disagrees with the runtime"
-    );
-    assert_eq!(
-        dims,
-        [1i64, 4, 4, 3],
-        "a nearest-neighbour 2x upsample of NHWC [1, 2, 2, 3] is [1, 4, 4, 3]"
-    );
-    assert_eq!(n_elems, EXPECTED_OUTPUT.len());
     assert_eq!(
         out_data, EXPECTED_OUTPUT,
         "every input pixel must reappear verbatim in a 2x2 block of the output; \
