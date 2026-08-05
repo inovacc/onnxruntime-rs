@@ -1,259 +1,183 @@
-# ONNX Runtime
+# onnxruntime-rs
 
-[<img alt="github" src="https://img.shields.io/badge/github-nbigaouette/onnxruntime_rs-8da0cb?style=for-the-badge&labelColor=555555&logo=github" height="20">](https://github.com/nbigaouette/onnxruntime-rs)
-[<img alt="crates.io" src="https://img.shields.io/crates/v/onnxruntime.svg?style=for-the-badge&color=fc8d62&logo=rust" height="20">](https://crates.io/crates/onnxruntime)
-[<img alt="docs.rs" src="https://img.shields.io/badge/docs.rs-onnxruntime-66c2a5?style=for-the-badge&labelColor=555555&logoColor=white&logo=data:image/svg+xml;base64,PHN2ZyByb2xlPSJpbWciIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyIgdmlld0JveD0iMCAwIDUxMiA1MTIiPjxwYXRoIGZpbGw9IiNmNWY1ZjUiIGQ9Ik00ODguNiAyNTAuMkwzOTIgMjE0VjEwNS41YzAtMTUtOS4zLTI4LjQtMjMuNC0zMy43bC0xMDAtMzcuNWMtOC4xLTMuMS0xNy4xLTMuMS0yNS4zIDBsLTEwMCAzNy41Yy0xNC4xIDUuMy0yMy40IDE4LjctMjMuNCAzMy43VjIxNGwtOTYuNiAzNi4yQzkuMyAyNTUuNSAwIDI2OC45IDAgMjgzLjlWMzk0YzAgMTMuNiA3LjcgMjYuMSAxOS45IDMyLjJsMTAwIDUwYzEwLjEgNS4xIDIyLjEgNS4xIDMyLjIgMGwxMDMuOS01MiAxMDMuOSA1MmMxMC4xIDUuMSAyMi4xIDUuMSAzMi4yIDBsMTAwLTUwYzEyLjItNi4xIDE5LjktMTguNiAxOS45LTMyLjJWMjgzLjljMC0xNS05LjMtMjguNC0yMy40LTMzLjd6TTM1OCAyMTQuOGwtODUgMzEuOXYtNjguMmw4NS0zN3Y3My4zek0xNTQgMTA0LjFsMTAyLTM4LjIgMTAyIDM4LjJ2LjZsLTEwMiA0MS40LTEwMi00MS40di0uNnptODQgMjkxLjFsLTg1IDQyLjV2LTc5LjFsODUtMzguOHY3NS40em0wLTExMmwtMTAyIDQxLjQtMTAyLTQxLjR2LS42bDEwMi0zOC4yIDEwMiAzOC4ydi42em0yNDAgMTEybC04NSA0Mi41di03OS4xbDg1LTM4Ljh2NzUuNHptMC0xMTJsLTEwMiA0MS40LTEwMi00MS40di0uNmwxMDItMzguMiAxMDIgMzguMnYuNnoiPjwvcGF0aD48L3N2Zz4K" height="20">](https://docs.rs/onnxruntime)
-[<img alt="build status" src="https://img.shields.io/github/workflow/status/nbigaouette/onnxruntime-rs/Rust/master?style=for-the-badge" height="20">](https://github.com/nbigaouette/onnxruntime-rs/actions?query=branch%3Amaster)
-[![codecov](https://codecov.io/gh/nbigaouette/onnxruntime-rs/branch/master/graph/badge.svg)](https://codecov.io/gh/nbigaouette/onnxruntime-rs)
+<!-- rev:001 (RFC 3339) 2026-08-05T21:19:38Z -->
 
-This is an attempt at a Rust wrapper for
-[Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime) (version 1.8).
+Rust bindings to [Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime)
+C API, targeting **ONNX Runtime 1.28.0**.
 
-This project consist on two crates:
+A fork of [`nbigaouette/onnxruntime-rs`](https://github.com/nbigaouette/onnxruntime-rs),
+which targeted ONNX Runtime 1.8. This fork is not published to any registry; both
+crates carry `publish = false`.
 
-* [`onnxruntime-sys`](onnxruntime-sys): Low-level binding to the C API;
-* [`onnxruntime`](onnxruntime): High-level and safe API.
+## Layout
 
-[Changelog](CHANGELOG.md)
+| Path | State |
+|---|---|
+| [`onnxruntime-sys`](onnxruntime-sys) | Low-level bindings to the C API. Retargeted to 1.28.0. This is what currently builds. |
+| [`onnxruntime`](onnxruntime) | High-level safe API. Written against 1.8 semantics, **does not compile**, and is excluded from the workspace. It is rebuilt separately. |
 
-The `build.rs` script supports downloading pre-built versions of the Microsoft ONNX Runtime,
-which provides the following targets:
+The workspace deliberately lists only `onnxruntime-sys` as a member and
+`onnxruntime` under `exclude`. If `cargo build` ever starts trying to compile the
+safe crate, the exclusion was lost.
 
-CPU:
+## Supported targets
 
-* Linux x86_64
-* macOS x86_64
-* macOS aarch64 (no pre-built binaries, no CI testing, see [#74](https://github.com/nbigaouette/onnxruntime-rs/pull/74))
-* Windows i686
-* Windows x86_64
+**`x86_64-pc-windows-msvc` only.** Every other target hits a `compile_error!` in
+`onnxruntime-sys/src/generated/bindings.rs` with a message saying so.
 
-GPU:
+Linux and macOS are **deferred by decision** — this project finishes Windows
+first — not blocked. Nothing in the design is Windows-specific except the
+resolved-path lookup (`GetModuleFileNameW`); the POSIX equivalent (`dladdr`)
+belongs with that platform work.
 
-* Linux x86_64
-* Windows x86_64
+## How the runtime is obtained
 
----
+Nothing is linked, and nothing is downloaded at build time.
 
-**WARNING**:
+`onnxruntime-sys/build.rs` does exactly one thing: optionally regenerate bindings
+from the headers in the pinned `third_party/onnxruntime` submodule (tag
+`v1.28.0`). It emits no `cargo:rustc-link-lib` and no `cargo:rustc-link-search`.
+The default build does not even read a header — it includes the bindings already
+committed under `src/generated/`.
 
-* This is an experiment and work in progress; it is _not_ complete/working/safe. Help welcome!
-* Basic inference works, see [`onnxruntime/examples/sample.rs`](onnxruntime/examples/sample.rs) or [`onnxruntime/tests/integration_tests.rs`](onnxruntime/tests/integration_tests.rs)
-* ONNX Runtime has many options to control the inference process but those options are not yet exposed.
-* This was developed and tested on macOS Catalina. Other platforms should work but have not been tested.
+The shared library is resolved and opened at **run time** by
+`onnxruntime-sys/src/loader.rs`:
 
----
+- `OrtGetApiBase` is the only symbol ever looked up by name, through `libloading`.
+- Every other entry point — 424 of them — arrives as a function-pointer field on
+  the `OrtApi` vtable that call returns.
+- The loader enforces a hard **C API version floor**. A runtime serving below
+  `ORT_API_VERSION` (28) is refused, with a message naming the resolved file and
+  both versions.
+- Whichever candidate wins, the loader asks the OS which file actually backs the
+  mapped image and reports *that*, not the string it was handed.
+
+This is a response to a specific defect in the pre-fork code: the crate linked
+ONNX Runtime 1.8.1 at build time while the process executed whatever
+`onnxruntime.dll` was on the system `PATH` (in practice 1.17), and model
+introspection printed correct-looking numbers throughout, because the calls it
+made sit at low vtable offsets that had not moved. With no link-time dependency,
+the linked version and the loaded version cannot disagree — there is no linked
+version. The version floor is what rules out loading a runtime older than the
+headers these bindings were generated from.
+
+## Configuration
+
+**`ORT_DYLIB_PATH` is the only knob.** There is no `ORT_STRATEGY`, no
+`ORT_LIB_LOCATION`, and no `ORT_USE_CUDA`; those were build-script strategies and
+the build script no longer chooses anything.
+
+| Value | Behaviour |
+|---|---|
+| set and **non-empty** | That path is authoritative. It is the only candidate tried, and if it will not load, the loader fails *naming that path* — it does not fall through to the OS search path. |
+| unset, or set but **empty** | Treated as "not configured". The loader hands the bare platform name (`onnxruntime.dll`) to the OS loader search path, and whatever that turns up must still clear the version floor. |
+
+`Runtime::load_from` gives the authoritative behaviour programmatically, without
+touching the environment.
+
+Being authoritative is the point: naming a file and then silently loading a
+different one is the exact failure this crate exists to prevent. Note the
+consequence for the bare-name path — it inherits the Windows DLL search order,
+so a DLL planted next to the executable wins. That limitation is recorded in
+[`docs/ISSUES.md`](docs/ISSUES.md) (ISS-002); setting `ORT_DYLIB_PATH` is the
+mitigation.
+
+The repo's [`.cargo/config.toml`](.cargo/config.toml) sets `ORT_DYLIB_PATH` for
+`cargo` invocations so the tests need no per-shell setup. It uses Cargo's default
+`force = false`, so a value already present in your shell wins.
 
 ## Setup
 
-Three different strategy to obtain the ONNX Runtime are supported by the `build.rs` script:
+### 1. Clone with the submodule
 
-1. Download a pre-built binary from upstream;
-2. Point to a local version already installed;
-3. Compile from source (not yet implemented).
-
-To select which strategy to use, set the `ORT_STRATEGY` environment variable to:
-
-1. `download`: This is the default if `ORT_STRATEGY` is not set;
-2. `system`: To use a locally installed version (use `ORT_LIB_LOCATION` environment variable to point to the install path)
-3. `compile`: To compile the library
-
-The `download` strategy supports downloading a version of ONNX that supports CUDA. To use this, set the
-environment variable `ORT_USE_CUDA=1` (only supports Linux or Windows).
-
-Until the build script allow compilation of the runtime, see the [compilation notes](ONNX_Compilation_Notes.md)
-for some details on the process.
-
-### Note on 'ORT_STRATEGY=system'
-
-When using `ORT_STRATEGY=system`, executing a built crate binary (for example the tests) might fail, at least on macOS,
-if the library is not installed in a system path. An error similar to the following happens:
-
-```text
-dyld: Library not loaded: @rpath/libonnxruntime.1.7.1.dylib
-  Referenced from: onnxruntime-rs.git/target/debug/deps/onnxruntime_sys-22eb0e3e89a0278c
-  Reason: image not found
+```powershell
+git clone --recurse-submodules https://github.com/inovacc/onnxruntime-rs
+# or, in an existing clone:
+git submodule update --init third_party/onnxruntime
 ```
 
-To fix, one can either:
+The submodule supplies **headers only**, and only for the optional
+`generate-bindings` feature. The default build does not need it.
 
-* Set the `LD_LIBRARY_PATH` environment variable to point to the path where the library can be found.
-* Adapt the `.cargo/config` file to contain a linker flag to provide the **full** path:
-  
-  ```toml
-  [target.aarch64-apple-darwin]
-  rustflags = ["-C", "link-args=-Wl,-rpath,/full/path/to/onnxruntime/lib"]
-  ```
+### 2. Fetch a runtime
 
-See [rust-lang/cargo #5077](https://github.com/rust-lang/cargo/issues/5077) for more information.
-
-## Example
-
-The C++ example that uses the C API
-([`C_Api_Sample.cpp`](https://github.com/microsoft/onnxruntime/blob/v1.3.1/csharp/test/Microsoft.ML.OnnxRuntime.EndToEndTests.Capi/C_Api_Sample.cpp))
-was ported to both the low level crate (`onnxruntime-sys`) and the high level on (`onnxruntime`).
-
-### onnxruntime-sys
-
-To run this example ([`onnxruntime-sys/examples/c_api_sample.rs`](onnxruntime-sys/examples/c_api_sample.rs)):
-
-```sh
-# Download the model (SqueezeNet 1.0, ONNX version: 1.3, Opset version: 8)
-❯ curl -LO "https://github.com/onnx/models/raw/master/vision/classification/squeezenet/model/squeezenet1.0-8.onnx"
-❯ cargo run --example c_api_sample
-[...]
-    Finished dev [unoptimized + debuginfo] target(s) in 1.88s
-     Running `target/debug/examples/c_api_sample`
-Using Onnxruntime C API
-2020-08-09 09:37:41.554922 [I:onnxruntime:, inference_session.cc:174 ConstructorCommon] Creating and using per session threadpools since use_per_session_threads_ is true
-2020-08-09 09:37:41.556650 [I:onnxruntime:, inference_session.cc:830 Initialize] Initializing session.
-2020-08-09 09:37:41.556665 [I:onnxruntime:, inference_session.cc:848 Initialize] Adding default CPU execution provider.
-2020-08-09 09:37:41.556678 [I:onnxruntime:test, bfc_arena.cc:15 BFCArena] Creating BFCArena for Cpu
-2020-08-09 09:37:41.556687 [V:onnxruntime:test, bfc_arena.cc:32 BFCArena] Creating 21 bins of max chunk size 256 to 268435456
-2020-08-09 09:37:41.558313 [I:onnxruntime:, reshape_fusion.cc:37 ApplyImpl] Total fused reshape node count: 0
-2020-08-09 09:37:41.559327 [I:onnxruntime:, reshape_fusion.cc:37 ApplyImpl] Total fused reshape node count: 0
-2020-08-09 09:37:41.559476 [I:onnxruntime:, reshape_fusion.cc:37 ApplyImpl] Total fused reshape node count: 0
-2020-08-09 09:37:41.559607 [V:onnxruntime:, inference_session.cc:671 TransformGraph] Node placements
-2020-08-09 09:37:41.559615 [V:onnxruntime:, inference_session.cc:673 TransformGraph] All nodes have been placed on [CPUExecutionProvider].
-2020-08-09 09:37:41.559639 [I:onnxruntime:, session_state.cc:25 SetGraph] SaveMLValueNameIndexMapping
-2020-08-09 09:37:41.559787 [I:onnxruntime:, session_state.cc:70 SetGraph] Done saving OrtValue mappings.
-2020-08-09 09:37:41.560252 [I:onnxruntime:, session_state_initializer.cc:178 SaveInitializedTensors] Saving initialized tensors.
-2020-08-09 09:37:41.563467 [I:onnxruntime:, session_state_initializer.cc:223 SaveInitializedTensors] Done saving initialized tensors
-2020-08-09 09:37:41.563979 [I:onnxruntime:, inference_session.cc:919 Initialize] Session successfully initialized.
-Number of inputs = 1
-Input 0 : name=data_0
-Input 0 : type=1
-Input 0 : num_dims=4
-Input 0 : dim 0=1
-Input 0 : dim 1=3
-Input 0 : dim 2=224
-Input 0 : dim 3=224
-2020-08-09 09:37:41.573127 [I:onnxruntime:, sequential_executor.cc:145 Execute] Begin execution
-2020-08-09 09:37:41.573183 [I:onnxruntime:test, bfc_arena.cc:259 AllocateRawInternal] Extending BFCArena for Cpu. bin_num:13 rounded_bytes:3154176
-2020-08-09 09:37:41.573197 [I:onnxruntime:test, bfc_arena.cc:143 Extend] Extended allocation by 4194304 bytes.
-2020-08-09 09:37:41.573203 [I:onnxruntime:test, bfc_arena.cc:147 Extend] Total allocated bytes: 9137152
-2020-08-09 09:37:41.573212 [I:onnxruntime:test, bfc_arena.cc:150 Extend] Allocated memory at 0x7fb7d6cb7000 to 0x7fb7d70b7000
-2020-08-09 09:37:41.573248 [I:onnxruntime:test, bfc_arena.cc:259 AllocateRawInternal] Extending BFCArena for Cpu. bin_num:8 rounded_bytes:65536
-2020-08-09 09:37:41.573256 [I:onnxruntime:test, bfc_arena.cc:143 Extend] Extended allocation by 4194304 bytes.
-2020-08-09 09:37:41.573262 [I:onnxruntime:test, bfc_arena.cc:147 Extend] Total allocated bytes: 13331456
-2020-08-09 09:37:41.573268 [I:onnxruntime:test, bfc_arena.cc:150 Extend] Allocated memory at 0x7fb7d70b7000 to 0x7fb7d74b7000
-Score for class [0] =  0.000045440644
-Score for class [1] =  0.0038458651
-Score for class [2] =  0.00012494653
-Score for class [3] =  0.0011804523
-Score for class [4] =  0.0013169361
-Done!
+```powershell
+pwsh -NoProfile -File scripts/fetch-ort-runtime.ps1
 ```
 
-### onnxruntime
+[`scripts/fetch-ort-runtime.ps1`](scripts/fetch-ort-runtime.ps1) downloads the
+official ONNX Runtime 1.28.0 Windows x64 release, verifies its SHA-256 against a
+pin in the script, and unpacks it under `third_party/runtime/` — which is
+gitignored, because a release archive does not belong in this repository.
 
-To run this example ([`onnxruntime/examples/sample.rs`](onnxruntime/examples/sample.rs)):
+`.cargo/config.toml` points `ORT_DYLIB_PATH` at the DLL it unpacks. If you would
+rather use a runtime you already have, skip this step and set `ORT_DYLIB_PATH`
+yourself; it must serve C API v28 or newer.
 
-```sh
-# Download the model (SqueezeNet 1.0, ONNX version: 1.3, Opset version: 8)
-❯ curl -LO "https://github.com/onnx/models/raw/master/vision/classification/squeezenet/model/squeezenet1.0-8.onnx"
-❯ cargo run --example sample
-[...]
-    Finished dev [unoptimized + debuginfo] target(s) in 13.62s
-     Running `target/debug/examples/sample`
-Uninitialized environment found, initializing it with name "test".
-2020-08-09 09:34:37.395577 [I:onnxruntime:, inference_session.cc:174 ConstructorCommon] Creating and using per session threadpools since use_per_session_threads_ is true
-2020-08-09 09:34:37.399253 [I:onnxruntime:, inference_session.cc:830 Initialize] Initializing session.
-2020-08-09 09:34:37.399284 [I:onnxruntime:, inference_session.cc:848 Initialize] Adding default CPU execution provider.
-2020-08-09 09:34:37.399313 [I:onnxruntime:test, bfc_arena.cc:15 BFCArena] Creating BFCArena for Cpu
-2020-08-09 09:34:37.399335 [V:onnxruntime:test, bfc_arena.cc:32 BFCArena] Creating 21 bins of max chunk size 256 to 268435456
-2020-08-09 09:34:37.410516 [I:onnxruntime:, reshape_fusion.cc:37 ApplyImpl] Total fused reshape node count: 0
-2020-08-09 09:34:37.417478 [I:onnxruntime:, reshape_fusion.cc:37 ApplyImpl] Total fused reshape node count: 0
-2020-08-09 09:34:37.420131 [I:onnxruntime:, reshape_fusion.cc:37 ApplyImpl] Total fused reshape node count: 0
-2020-08-09 09:34:37.422623 [V:onnxruntime:, inference_session.cc:671 TransformGraph] Node placements
-2020-08-09 09:34:37.428863 [V:onnxruntime:, inference_session.cc:673 TransformGraph] All nodes have been placed on [CPUExecutionProvider].
-2020-08-09 09:34:37.428954 [I:onnxruntime:, session_state.cc:25 SetGraph] SaveMLValueNameIndexMapping
-2020-08-09 09:34:37.429079 [I:onnxruntime:, session_state.cc:70 SetGraph] Done saving OrtValue mappings.
-2020-08-09 09:34:37.429925 [I:onnxruntime:, session_state_initializer.cc:178 SaveInitializedTensors] Saving initialized tensors.
-2020-08-09 09:34:37.436300 [I:onnxruntime:, session_state_initializer.cc:223 SaveInitializedTensors] Done saving initialized tensors
-2020-08-09 09:34:37.437255 [I:onnxruntime:, inference_session.cc:919 Initialize] Session successfully initialized.
-Dropping the session options.
-2020-08-09 09:34:37.448956 [I:onnxruntime:, sequential_executor.cc:145 Execute] Begin execution
-2020-08-09 09:34:37.449041 [I:onnxruntime:test, bfc_arena.cc:259 AllocateRawInternal] Extending BFCArena for Cpu. bin_num:13 rounded_bytes:3154176
-2020-08-09 09:34:37.449072 [I:onnxruntime:test, bfc_arena.cc:143 Extend] Extended allocation by 4194304 bytes.
-2020-08-09 09:34:37.449087 [I:onnxruntime:test, bfc_arena.cc:147 Extend] Total allocated bytes: 9137152
-2020-08-09 09:34:37.449104 [I:onnxruntime:test, bfc_arena.cc:150 Extend] Allocated memory at 0x7fb3b9585000 to 0x7fb3b9985000
-2020-08-09 09:34:37.449176 [I:onnxruntime:test, bfc_arena.cc:259 AllocateRawInternal] Extending BFCArena for Cpu. bin_num:8 rounded_bytes:65536
-2020-08-09 09:34:37.449196 [I:onnxruntime:test, bfc_arena.cc:143 Extend] Extended allocation by 4194304 bytes.
-2020-08-09 09:34:37.449209 [I:onnxruntime:test, bfc_arena.cc:147 Extend] Total allocated bytes: 13331456
-2020-08-09 09:34:37.449222 [I:onnxruntime:test, bfc_arena.cc:150 Extend] Allocated memory at 0x7fb3b9985000 to 0x7fb3b9d85000
-Dropping Tensor.
-Score for class [0] =  0.000045440578
-Score for class [1] =  0.0038458686
-Score for class [2] =  0.0001249467
-Score for class [3] =  0.0011804511
-Score for class [4] =  0.00131694
-Dropping TensorFromOrt.
-Dropping the session.
-Dropping the memory information.
-Dropping the environment.
+### 3. Build and test
+
+```powershell
+cargo build
+cargo test -p onnxruntime-sys
 ```
 
-See also the integration tests ([`onnxruntime/tests/integration_tests.rs`](onnxruntime/tests/integration_tests.rs))
-that performs simple model download and inference, validating the results.
+The tests **fail loudly rather than skip** when no runtime is present. That is
+deliberate: a test that quietly passes without having loaded anything reports
+success it did not earn. If `ORT_DYLIB_PATH` names a file that is not there, the
+failure says which file.
 
-## Bindings Generation
+Three test files:
 
-Bindings (the basis of `onnxruntime-sys`) are committed to the git repository. This means `bindgen` is not
-a dependency anymore on every build (it was made optional) and thus build times are better.
+- `tests/bindings_shape.rs` — ABI-shape assertions on the generated bindings
+  (`ORT_API_VERSION`, `size_of::<OrtApi>()`, newtype enums, and that no linkable
+  function or static was emitted). Needs no runtime.
+- `tests/loader.rs` — resolution policy and reporting against a real 1.28
+  library: which file was loaded, that the report is the OS's answer and not an
+  echo of the request, and that a downlevel runtime is refused.
+- `tests/session_smoke.rs` — creates an environment and a session against
+  `onnxruntime/tests/data/upsample.onnx`, runs it, and compares all 48 output
+  values against the nearest-neighbour 2× upsample the operator is defined to
+  perform.
 
-To generate new bindings (for example if they don't exists for your platform or if a version bump occurred), build the crate with the `generate-bindings` feature.
+These are machine results, not a claim that the crate is correct.
 
-NOTE: Make sure to have the `rustfmt` rustup component present so that bindings are formatted:
+## Regenerating bindings
 
-```sh
+Bindings are committed under `onnxruntime-sys/src/generated/`, so `bindgen` is
+not a dependency of an ordinary build.
+
+```powershell
 rustup component add rustfmt
+cargo build -p onnxruntime-sys --features generate-bindings
 ```
 
-Then on each platform build with the proper feature flag:
+This reads the pinned submodule headers and rewrites
+`src/generated/<target_os>/<target_arch>/bindings.rs`. It requires libclang for
+`bindgen`. Enum style is **newtype**, not Rust `enum`: a value outside the known
+set is a legal thing for a future runtime to return and an invalid discriminant
+is undefined behaviour. Free functions are blocklisted wholesale — reintroducing
+one would reintroduce the link-time dependency this design removes, and
+`tests/bindings_shape.rs` fails the build if any appear.
 
-```sh
-❯ cd onnxruntime-sys
-❯ cargo build --features generate-bindings
-```
+## Toolchain
 
-### Generating Bindings for Linux With Docker
+[`rust-toolchain.toml`](rust-toolchain.toml) pins 1.96.0 with `rustfmt` and
+`clippy`. The workspace declares `rust-version = "1.85"` as its MSRV (edition
+2024's floor) and `resolver = "3"`.
 
-Prepare the container:
+## Further reading
 
-```sh
-❯ docker run -it --rm --name rustbuilder -v "$PWD":/usr/src/myapp -w /usr/src/myapp rust:1.50.0 /bin/bash
-❯ apt-get update
-❯ apt-get install clang
-❯ rustup component add rustfmt
-```
-
-Generate the bindings:
-
-```sh
-❯ docker exec -it --user "$(id -u)":"$(id -g)" rustbuilder /bin/bash
-❯ cd onnxruntime-sys
-❯ cargo build --features generate-bindings
-```
-
-### Generating Bindings for Windows With Vagrant
-
-You can use [nbigaouette/windows_vagrant_rust](https://github.com/nbigaouette/windows_vagrant_rust)
-to provision a Windows VM that can build the project and generate the bindings.
-
-Windows can build both x86 and x86_64 bindings:
-
-```sh
-❯ rustup target add i686-pc-windows-msvc x86_64-pc-windows-msvc
-❯ cd onnxruntime-sys
-❯ cargo build --features generate-bindings --target i686-pc-windows-msvc
-❯ cargo build --features generate-bindings --target x86_64-pc-windows-msvc
-```
+- [`docs/BUGS.md`](docs/BUGS.md) — defects, kept after they are fixed
+- [`docs/ISSUES.md`](docs/ISSUES.md) — limitations accepted on purpose
+- [`docs/BACKLOG.md`](docs/BACKLOG.md) — deferred work
+- [`docs/superpowers/specs/`](docs/superpowers/specs) and
+  [`docs/superpowers/plans/`](docs/superpowers/plans) — the design and the
+  implementation plan behind the 1.28 retarget
+- [Changelog](CHANGELOG.md)
 
 ## Conduct
 
-The [Rust Code of Conduct](https://www.rust-lang.org/conduct.html) shall be respected. For
-escalation or moderation issues please contact Nicolas (nbigaouette@gmail.com)
-instead of the Rust moderation team.
+The [Rust Code of Conduct](https://www.rust-lang.org/conduct.html) shall be respected.
 
 ## License
 
