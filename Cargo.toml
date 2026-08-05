@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "onnxruntime-sys",
 ]
@@ -12,7 +12,7 @@ exclude = [
 # Settled once here so every member -- and every member Plan 2 adds -- inherits the
 # same edition and MSRV instead of drifting apart one manifest at a time.
 [workspace.package]
-edition = "2021"
+edition = "2024"
 # Edition 2024 requires 1.85, so this floor is the one that lets the edition move
 # without moving the MSRV again. The toolchain actually developed against is pinned
 # separately in rust-toolchain.toml; this is the oldest compiler the crate claims.

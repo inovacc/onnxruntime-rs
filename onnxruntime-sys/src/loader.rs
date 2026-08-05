@@ -33,7 +33,7 @@ use std::sync::{Mutex, OnceLock};
 
 use libloading::{Library, Symbol};
 
-use crate::{OrtApi, OrtApiBase, ORT_API_VERSION};
+use crate::{ORT_API_VERSION, OrtApi, OrtApiBase};
 
 /// Name of the environment variable naming an explicit library to load.
 pub const ORT_DYLIB_PATH_ENV: &str = "ORT_DYLIB_PATH";
@@ -165,8 +165,13 @@ mod win {
     // `HMODULE` is a pointer-sized handle; `isize` is its representation here
     // and is exactly what `libloading::os::windows::Library::into_raw` returns,
     // so the two agree by construction rather than by coincidence.
+    // `unsafe extern` rather than a bare `extern`: from edition 2024 the block
+    // itself must be marked unsafe, because declaring a foreign signature is
+    // where the ABI claim is made and getting it wrong is unsound at every call
+    // site. The spelling is accepted in every edition from Rust 1.82 on, so it
+    // is not an edition-2024-only construct.
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetModuleFileNameW(module: isize, filename: *mut u16, size: u32) -> u32;
     }
 
