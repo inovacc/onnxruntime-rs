@@ -1,0 +1,14 @@
+# The toolchain this crate is developed and verified against. Distinct from the
+# MSRV in [workspace.package] (rust-version = "1.85"), which is the OLDEST
+# compiler the crate claims to support: this file pins the ONE compiler whose
+# output the recorded build/test/clippy/fmt results came from, so a rerun on
+# another machine measures the same thing.
+#
+# Pinning matters more than usual here because this crate's whole job is exact
+# ABI layout. `size_of::<OrtApi>() == 424 * 8` is asserted against a struct
+# rustc lays out, and rustfmt/clippy output is version-sensitive, so "whatever
+# stable is today" would make those results drift silently.
+[toolchain]
+channel = "1.96.0"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]

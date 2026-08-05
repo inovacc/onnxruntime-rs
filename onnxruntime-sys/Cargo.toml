@@ -1,21 +1,34 @@
 [package]
-authors = ["Nicolas Bigaouette <nbigaouette@elementai.com>"]
-edition = "2018"
 name = "onnxruntime-sys"
 version = "0.0.14"
+authors = ["Nicolas Bigaouette <nbigaouette@elementai.com>"]
 
 description = "Unsafe wrapper around Microsoft's ONNX Runtime"
 documentation = "https://docs.rs/onnxruntime-sys"
-homepage = "https://github.com/nbigaouette/onnxruntime-rs"
-license = "MIT OR Apache-2.0"
+homepage = "https://github.com/inovacc/onnxruntime-rs"
 readme = "../README.md"
-repository = "https://github.com/nbigaouette/onnxruntime-rs"
 
 categories = ["science"]
 keywords = ["neuralnetworks", "onnx", "bindings"]
 
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Kept deliberately, and NOT because anything is linked -- nothing is; build.rs
+# emits no `cargo:rustc-link-lib` and the runtime is resolved by src/loader.rs at
+# run time. `links` is being used for the other guarantee Cargo attaches to it:
+# at most one crate in a dependency graph may claim a given native library. ONNX
+# Runtime's `Env` is process-global, so two independently-vendored copies of this
+# crate in one binary is a bug, and this is the only place Cargo will refuse it
+# outright rather than let it surface as a runtime surprise. The tension -- a
+# `links` key naming a library that is never linked -- is known and accepted.
 links = "onnxruntime"
-publish = false
+
+[lints]
+workspace = true
 
 # bindings.rs is bindgen output that deliberately carries ONNX Runtime's own
 # Doxygen doc comments across from the C headers (kept ON PURPOSE so this
@@ -28,10 +41,10 @@ publish = false
 doctest = false
 
 [dependencies]
-libloading = "0.8"
+libloading.workspace = true
 
 [build-dependencies]
-bindgen = { version = "0.72", optional = true }
+bindgen = { workspace = true, optional = true }
 
 [features]
 default = []
