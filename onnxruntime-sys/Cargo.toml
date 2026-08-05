@@ -36,12 +36,10 @@ bindgen = { version = "0.72", optional = true }
 [features]
 default = []
 
-# Disable build script, used to prevent issues with docs.rs
-disable-sys-build-script = []
-# Use bindgen to regenerate bindings from the pinned submodule headers
+# The default (no features) build needs no ONNX Runtime headers at all -- it
+# just includes the bindings already committed under src/generated/**, and
+# build.rs's header-existence check is gated behind this feature so it never
+# runs on that path. So there is nothing left to disable for docs.rs or any
+# other headerless environment; only opt in here to regenerate bindings from
+# the pinned submodule headers.
 generate-bindings = ["bindgen"]
-
-[package.metadata.docs.rs]
-# Disable the build.rs on https://docs.rs since it can cause
-# issue there and it's not needed.
-features = ["disable-sys-build-script"]
