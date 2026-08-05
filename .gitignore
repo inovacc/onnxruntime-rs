@@ -1,5 +1,6 @@
 # Rust build output
 /target/
+target/
 **/*.rs.bk
 
 # Ephemeral command-audit scripts (see AGENTS.md script execution rule)
@@ -13,4 +14,5 @@
 
 # Fetched ONNX Runtime binaries (not vendored - see .scripts/00-B_fetch_ort_runtime.ps1)
 /third_party/runtime/
+
 

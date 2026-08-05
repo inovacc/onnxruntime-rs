@@ -285,11 +285,17 @@ bindgen = { version = "0.72", optional = true }
 [features]
 default = []
 
-# Disable build script, used to prevent issues with docs.rs
-disable-sys-build-script = []
-# Use bindgen to regenerate bindings from the pinned submodule headers
+# Use bindgen to regenerate bindings from the pinned submodule headers.
+# The default path needs no headers at all, so there is nothing left to disable
+# and the old `disable-sys-build-script` escape hatch is gone.
 generate-bindings = ["bindgen"]
 ```
+
+The header-existence check must live **inside** the `#[cfg(feature = "generate-bindings")]`
+`generate_bindings` function, not in `main()`. A default build uses the committed bindings and
+must succeed with no submodule checkout at all. Do not add a `[package.metadata.docs.rs]` block
+referencing a `disable-sys-build-script` feature — it no longer exists, and a dangling feature
+reference is a hard Cargo manifest-resolution error.
 
 `ureq`, `zip`, `flate2` and `tar` are removed: the build script no longer downloads or extracts
 anything. Removing `zip 0.5` also removes `time 0.1.45` and with it RUSTSEC-2020-0071.
