@@ -1,5 +1,10 @@
 [workspace]
+resolver = "2"
 members = [
     "onnxruntime-sys",
+]
+# The `onnxruntime` safe crate is written against ORT 1.8 semantics and does not
+# survive the 1.28 binding regeneration. It is rebuilt in Plan 2 and re-added then.
+exclude = [
     "onnxruntime",
 ]

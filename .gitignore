@@ -11,3 +11,6 @@
 # SDD progress ledger (scratch)
 .superpowers/
 
+# Fetched ONNX Runtime binaries (not vendored - see .scripts/00-B_fetch_ort_runtime.ps1)
+/third_party/runtime/
+
