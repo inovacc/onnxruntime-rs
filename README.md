@@ -1,6 +1,6 @@
 # onnxruntime-rs
 
-<!-- rev:001 (RFC 3339) 2026-08-05T21:19:38Z -->
+<!-- rev:002 (RFC 3339) 2026-08-05T21:48:13Z -->
 
 Rust bindings to [Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime)
 C API, targeting **ONNX Runtime 1.28.0**.
@@ -96,8 +96,37 @@ git clone --recurse-submodules https://github.com/inovacc/onnxruntime-rs
 git submodule update --init third_party/onnxruntime
 ```
 
-The submodule supplies **headers only**, and only for the optional
-`generate-bindings` feature. The default build does not need it.
+The submodule is pinned to tag `v1.28.0` solely to supply the C API headers
+that binding generation (the optional `generate-bindings` feature) reads from
+`third_party/onnxruntime/include/onnxruntime/core/session/`. **Nothing builds
+ONNX Runtime from source** — the default build does not even need this step.
+
+**This is not a small download.** `.gitmodules` sets `shallow = true`, so the
+command above performs a depth-1 clone rather than fetching the upstream
+repository's full history; even so, expect roughly **1–2 GB and 1–3 minutes**
+on a typical connection, because only ~24% of what gets checked out
+(`include/`) is ever read. If that size and time comes as a surprise, that
+surprise is the entire reason this paragraph exists.
+
+**Windows note:** `microsoft/onnxruntime` contains paths deep enough to exceed
+Windows' 260-character `MAX_PATH` limit (e.g. under `csharp/` and
+`onnxruntime/contrib_ops/cuda/...`). If your clone path is already long, the
+submodule checkout can fail on some of those files and leave `git status`
+showing the submodule as modified/dirty. Before initialising, run:
+
+```powershell
+git config --global core.longpaths true
+```
+
+If you already hit this (a dirty submodule after the command above), that
+setting alone will not fix an existing broken checkout — re-run
+`git submodule update --init third_party/onnxruntime` after setting it (or
+`git submodule deinit -f third_party/onnxruntime` first, then re-init).
+
+Either way, **this does not affect `cargo build` or `cargo test`.** The build
+only reads the shallow `include/.../session/` header paths, which are never
+among the long ones that fail; the affected files live under directories this
+crate never opens. See [`docs/ISSUES.md`](docs/ISSUES.md) (ISS-004).
 
 ### 2. Fetch a runtime
 

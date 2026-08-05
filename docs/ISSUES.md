@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:004 (RFC 3339) 2026-08-05T20:39:36Z -->
+<!-- rev:005 (RFC 3339) 2026-08-05T21:48:13Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -116,3 +116,67 @@ This entry exists so the next reviewer to notice it lands on the decision rather
 than re-opening it. If it is ever revisited, the thing to replace it with is
 another way to make a duplicated `OrtApi` vtable a **build**-time failure — not
 simply deleting the key.
+
+---
+
+## ISS-004 — on Windows, `git submodule update --init` can leave `third_party/onnxruntime` dirty due to `MAX_PATH`
+
+**Status:** OPEN — accepted, platform limitation
+**Area:** `third_party/onnxruntime` (submodule checkout), Windows only
+**Found:** Fresh-clone reproducibility verification, 2026-08-05
+(`.superpowers/sdd/fresh-clone-verification.md`)
+
+### What it is
+
+`microsoft/onnxruntime` (the upstream repo pinned as this project's submodule,
+solely for its C API headers) contains file paths deep enough to exceed
+Windows' 260-character `MAX_PATH` limit — for example under `csharp/` and
+`onnxruntime/contrib_ops/cuda/.../cross_attention/`. When the clone's base
+path is already moderately long, `git submodule update --init
+third_party/onnxruntime` (the command this project's own README documents)
+can fail to check out some of those files, leaving `git status` reporting the
+submodule as modified/dirty immediately after setup.
+
+Measured directly on this project's only supported target: a clone under an
+unusually deep scratch path (133 characters of base path before even reaching
+`third_party/onnxruntime/`) left **531 files** unable to check out, reproduced
+as `unable to create file ...: No such file or directory` on a direct `git
+checkout` of one of them. `git config core.longpaths` being `true` is
+necessary but not sufficient — the OS-level long-path opt-in governs whether
+`CreateFile` succeeds past 260 characters, and that scratch path was
+unusually deep, so a normal-length clone path would likely see fewer or zero
+failures for *that specific set* of files. But `microsoft/onnxruntime`'s own
+internal paths are independently deep enough (some over 120 characters before
+any base path at all) that a moderately long username or nested project
+directory can still trip this for some contributors — a real, reproducible
+hazard on this project's one supported platform, not a hypothetical.
+
+### Why it is accepted rather than fixed
+
+The submodule exists only to supply headers `build.rs` reads from
+`include/onnxruntime/core/session/` — shallow paths that are never among the
+ones that fail. The files that do fail to check out (deep paths under
+`csharp/`, CUDA kernels, mobile project files, etc.) are never read by this
+crate. Making the entire upstream tree check out cleanly on Windows is not
+this project's problem to solve; it is `microsoft/onnxruntime`'s own path
+layout, which this project has no control over.
+
+### Mitigation
+
+Enable Windows long-path support before initialising the submodule:
+
+```powershell
+git config --global core.longpaths true
+```
+
+This must be set **before** the checkout to take effect; if the submodule is
+already dirty, re-run `git submodule update --init third_party/onnxruntime`
+(or `git submodule deinit -f third_party/onnxruntime` first, then re-init)
+after setting it. `.gitmodules` also sets `shallow = true`, which reduces
+total transfer but does not by itself change which paths are long.
+
+**Build and tests are unaffected either way.** `cargo build` and `cargo test
+-p onnxruntime-sys` only read the shallow `include/.../session/` header
+paths, which check out successfully regardless of this issue — confirmed
+during the same verification run that found it (20/20 tests passed against a
+submodule left dirty by this exact failure).
