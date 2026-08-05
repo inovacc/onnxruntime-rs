@@ -1,0 +1,26 @@
+# The loader tests need a real ONNX Runtime to load. Point at the copy fetched by
+# .scripts/00-B_fetch_ort_runtime.ps1 so `cargo test` works without per-shell setup.
+#
+# The tests still FAIL LOUDLY rather than skip when no runtime is there: this file
+# only removes the per-shell ceremony after the documented fetch step, it does not
+# make a missing runtime survivable. If the file below is absent, the loader falls
+# through to the OS search path and whatever it finds must still clear the C API
+# version floor -- which is exactly the check this crate exists to perform.
+#
+# force = false (Cargo's default, spelled out here because it is load-bearing):
+# "the variables specified will not override values that already exist in the
+# environment", so an ORT_DYLIB_PATH already set in the shell WINS. That is how you
+# point the suite at a different runtime -- or at a deliberately bogus path, to
+# prove the failure is still loud -- without editing this file.
+#
+# relative = true: "evaluates the value as a config-relative path that is relative
+# to the parent directory of the .cargo directory that contains the config.toml
+# file", i.e. relative to the REPO ROOT (not to `.cargo/`), and the variable is set
+# to the full absolute path. So the path below works no matter which directory
+# cargo is invoked from.
+#
+# Both quotes are from the Cargo Book, "Configuration" -> "[env]"
+# (https://doc.rust-lang.org/cargo/reference/config.html#env), verified against
+# cargo 1.96.0 behaviour -- see .scripts/68-B_test_default_env.out.txt.
+[env]
+ORT_DYLIB_PATH = { value = "third_party/runtime/onnxruntime-win-x64-1.28.0/lib/onnxruntime.dll", relative = true, force = false }
