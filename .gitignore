@@ -1,0 +1,9 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Ephemeral command-audit scripts (see AGENTS.md script execution rule)
+.scripts/
+
+# Scratch / working area
+/tmp/
