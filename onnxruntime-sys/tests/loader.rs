@@ -87,6 +87,13 @@ fn reports_a_1_28_version_string() {
     // where the fetch step never ran this test would otherwise report a foreign
     // runtime's version string as a pass -- the vendored copy never fetched, the
     // suite green, and nothing to show for it.
+    assert_eq!(
+        rt.path_source(),
+        PathSource::Os,
+        "path() must be the file the OS reports, not a repeat of the request -- \
+         otherwise the same_file check below is comparing the requested path to \
+         itself and would pass no matter what actually loaded"
+    );
     assert!(
         same_file(rt.path(), &expected),
         "the version below would describe a DIFFERENT library: loaded {}, named {}",
@@ -109,6 +116,13 @@ fn api_table_is_non_null_and_usable() {
     let rt = loader::runtime().unwrap_or_else(|e| panic!("runtime should load: {}", e));
     // Same reason as above: a usable vtable proves nothing about the crate's
     // invariant unless it is the vtable of the library that was named.
+    assert_eq!(
+        rt.path_source(),
+        PathSource::Os,
+        "path() must be the file the OS reports, not a repeat of the request -- \
+         otherwise the same_file check below is comparing the requested path to \
+         itself and would pass no matter what actually loaded"
+    );
     assert!(
         same_file(rt.path(), &expected),
         "the vtable below belongs to a DIFFERENT library: loaded {}, named {}",
