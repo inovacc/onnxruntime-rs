@@ -14,25 +14,21 @@ repository = "https://github.com/nbigaouette/onnxruntime-rs"
 categories = ["science"]
 keywords = ["neuralnetworks", "onnx", "bindings"]
 
+links = "onnxruntime"
+publish = false
+
 [dependencies]
+libloading = "0.8"
 
 [build-dependencies]
-bindgen = { version = "0.59", optional = true }
-ureq = "2.1"
-
-# Used on Windows
-zip = "0.5"
-
-# Used on unix
-flate2 = "1.0"
-tar = "0.4"
+bindgen = { version = "0.72", optional = true }
 
 [features]
 default = []
 
 # Disable build script, used to prevent issues with docs.rs
 disable-sys-build-script = []
-# Use bindgen to generate bindings in build.rs
+# Use bindgen to regenerate bindings from the pinned submodule headers
 generate-bindings = ["bindgen"]
 
 [package.metadata.docs.rs]
