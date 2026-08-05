@@ -8,8 +8,9 @@
 //! noticed, because nothing ever said which library had answered.
 //!
 //! So the payload here is not only "a session was created". It is the library
-//! path and version that ANSWERED, printed to stderr, together with an assertion
-//! that the path is the one the operating system reported
+//! path and version that ANSWERED, printed to stderr and *asserted* here rather
+//! than delegated to `loader.rs`, together with an assertion that the path is
+//! the one the operating system reported
 //! ([`PathSource::Os`](onnxruntime_sys::PathSource::Os)) rather than an echo of
 //! what was requested. Without that last check the report could be a repeat of
 //! the request and a substituted runtime would look identical.
@@ -23,6 +24,7 @@
 //! name that file. It cannot pass without a runtime.
 
 use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
 use std::ptr;
 
 use onnxruntime_sys as sys;
@@ -51,7 +53,7 @@ unsafe fn check(api: &sys::OrtApi, status: *mut sys::OrtStatus, what: &str) {
     // string owned by the status object, which is still alive here, and it is
     // copied into an owned `String` before the status is released below.
     let text = unsafe {
-        let msg = (api.GetErrorMessage.unwrap())(status);
+        let msg = (api.GetErrorMessage.expect("OrtApi::GetErrorMessage"))(status);
         if msg.is_null() {
             String::from("<no message>")
         } else {
@@ -61,7 +63,7 @@ unsafe fn check(api: &sys::OrtApi, status: *mut sys::OrtStatus, what: &str) {
     // SAFETY: `status` is non-null and owned by us -- the C API transfers
     // ownership of a returned `OrtStatus` to the caller -- and nothing reads it
     // after this call.
-    unsafe { (api.ReleaseStatus.unwrap())(status) };
+    unsafe { (api.ReleaseStatus.expect("OrtApi::ReleaseStatus"))(status) };
     panic!("{} failed: {}", what, text);
 }
 
@@ -85,6 +87,17 @@ fn creates_a_session_and_introspects_upsample_onnx() {
          the report meaningless and hide exactly the substitution this test \
          exists to expose"
     );
+    assert!(
+        rt.version().starts_with("1.28"),
+        "this runtime reports {}, not 1.28.x -- the proof-of-life gate must be \
+         SELF-CONTAINED and must not delegate its identity check to the API \
+         version floor in loader.rs. libtest hides the eprintln above unless a \
+         test fails, so a printed-but-unasserted version is evidence nobody \
+         reads: relax that constant in the other module and this test would go \
+         on passing green against an older runtime, which is structurally the \
+         original bug",
+        rt.version()
+    );
 
     let model = concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -105,7 +118,7 @@ fn creates_a_session_and_introspects_upsample_onnx() {
     // and `&mut env` is a valid, exclusively-borrowed out-parameter slot of
     // exactly the declared type. `check` consumes the status and panics on it.
     unsafe {
-        let status = (api.CreateEnv.unwrap())(
+        let status = (api.CreateEnv.expect("OrtApi::CreateEnv"))(
             sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_WARNING,
             name.as_ptr(),
             &mut env,
@@ -122,7 +135,9 @@ fn creates_a_session_and_introspects_upsample_onnx() {
     // SAFETY: as above; `&mut opts` is a valid out-parameter slot of the
     // declared type and is not aliased.
     unsafe {
-        let status = (api.CreateSessionOptions.unwrap())(&mut opts);
+        let status = (api
+            .CreateSessionOptions
+            .expect("OrtApi::CreateSessionOptions"))(&mut opts);
         check(api, status, "CreateSessionOptions");
     }
     assert!(
@@ -146,7 +161,12 @@ fn creates_a_session_and_introspects_upsample_onnx() {
     // outlives the call, and its element type `u16` is what `wchar_t` is on
     // this target. `&mut session` is a valid out-parameter slot.
     unsafe {
-        let status = (api.CreateSession.unwrap())(env, model_wide.as_ptr(), opts, &mut session);
+        let status = (api.CreateSession.expect("OrtApi::CreateSession"))(
+            env,
+            model_wide.as_ptr(),
+            opts,
+            &mut session,
+        );
         check(api, status, "CreateSession");
     }
     assert!(
@@ -160,9 +180,13 @@ fn creates_a_session_and_introspects_upsample_onnx() {
     // SAFETY: `session` is a live session from this vtable; both out-parameters
     // are valid, exclusively-borrowed `usize` slots.
     unsafe {
-        let status = (api.SessionGetInputCount.unwrap())(session, &mut n_in);
+        let status = (api
+            .SessionGetInputCount
+            .expect("OrtApi::SessionGetInputCount"))(session, &mut n_in);
         check(api, status, "SessionGetInputCount");
-        let status = (api.SessionGetOutputCount.unwrap())(session, &mut n_out);
+        let status = (api
+            .SessionGetOutputCount
+            .expect("OrtApi::SessionGetOutputCount"))(session, &mut n_out);
         check(api, status, "SessionGetOutputCount");
     }
 
@@ -172,19 +196,32 @@ fn creates_a_session_and_introspects_upsample_onnx() {
 
     // --- input name, via ORT's allocator ---
     let mut alloc: *mut sys::OrtAllocator = ptr::null_mut();
-    let mut in_name: *mut std::os::raw::c_char = ptr::null_mut();
+    let mut in_name: *mut c_char = ptr::null_mut();
     // SAFETY: `GetAllocatorWithDefaultOptions` hands back ORT's process-wide
     // default allocator, which ORT owns and which therefore must NOT be
-    // released here. `SessionGetInputName` is called with an index strictly
-    // less than the count asserted above, and writes a NUL-terminated UTF-8
-    // string allocated by `alloc` into `in_name`.
+    // released here. `&mut alloc` is a valid out-parameter slot.
     unsafe {
-        let status = (api.GetAllocatorWithDefaultOptions.unwrap())(&mut alloc);
+        let status = (api
+            .GetAllocatorWithDefaultOptions
+            .expect("OrtApi::GetAllocatorWithDefaultOptions"))(&mut alloc);
         check(api, status, "GetAllocatorWithDefaultOptions");
-        let status = (api.SessionGetInputName.unwrap())(session, 0, alloc, &mut in_name);
+    }
+    // Checked BEFORE the allocator is handed to ORT, not after: this block is
+    // separate from the one below precisely so a null allocator is reported
+    // here rather than dereferenced inside `SessionGetInputName` first, which
+    // would turn the intended message into a segfault.
+    assert!(!alloc.is_null(), "the default allocator must not be null");
+
+    // SAFETY: `alloc` was just asserted non-null and is ORT's own allocator, so
+    // `SessionGetInputName` may allocate through it. The index is strictly less
+    // than the count asserted above. The call writes a NUL-terminated UTF-8
+    // string, allocated by `alloc` and owned by us, into `in_name`.
+    unsafe {
+        let status =
+            (api.SessionGetInputName
+                .expect("OrtApi::SessionGetInputName"))(session, 0, alloc, &mut in_name);
         check(api, status, "SessionGetInputName");
     }
-    assert!(!alloc.is_null(), "the default allocator must not be null");
     assert!(
         !in_name.is_null(),
         "SessionGetInputName reported success but returned null"
@@ -196,7 +233,7 @@ fn creates_a_session_and_introspects_upsample_onnx() {
     // is non-null and still valid (ORT owns it for the life of the process).
     let in_name_str = unsafe {
         let owned = CStr::from_ptr(in_name).to_string_lossy().into_owned();
-        ((*alloc).Free.unwrap())(alloc, in_name.cast());
+        ((*alloc).Free.expect("OrtAllocator::Free"))(alloc, in_name.cast());
         owned
     };
 
@@ -207,12 +244,20 @@ fn creates_a_session_and_introspects_upsample_onnx() {
     assert_eq!(in_name_str, "up_sampling2d_input:0");
 
     // --- teardown, in reverse order of creation ---
+    //
+    // Deliberate: an assertion that fires above this point leaks `env`, `opts`
+    // and `session`. That is an accepted trade in a proof-of-life test whose
+    // process is about to exit -- RAII guards would add machinery whose own
+    // correctness would then need proving -- and it is NOT a pattern to copy
+    // into library code, where a failed operation must not strand a handle.
+    //
     // SAFETY: each handle is non-null, was created through this vtable, is
     // released exactly once, and is not used again afterwards. The default
     // allocator is deliberately absent: it belongs to ORT, not to us.
     unsafe {
-        (api.ReleaseSession.unwrap())(session);
-        (api.ReleaseSessionOptions.unwrap())(opts);
-        (api.ReleaseEnv.unwrap())(env);
+        (api.ReleaseSession.expect("OrtApi::ReleaseSession"))(session);
+        (api.ReleaseSessionOptions
+            .expect("OrtApi::ReleaseSessionOptions"))(opts);
+        (api.ReleaseEnv.expect("OrtApi::ReleaseEnv"))(env);
     }
 }
