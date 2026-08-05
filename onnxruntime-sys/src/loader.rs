@@ -9,8 +9,11 @@
 //!
 //! Resolution order is explicit-beats-implicit:
 //!
-//! 1. `ORT_DYLIB_PATH`, if set and non-empty.
+//! 1. `ORT_DYLIB_PATH`, if set and non-empty. **Authoritative**: if it is set
+//!    and that library will not load, the load fails there. It is never a cue
+//!    to go looking for some other runtime instead.
 //! 2. The platform's bare library name, handed to the OS loader search path.
+//!    Reached only when no explicit path was given.
 //!
 //! A caller that wants neither can name a file directly with
 //! [`Runtime::load_from`].
@@ -55,10 +58,7 @@ pub enum LoadError {
     },
     /// The library loaded but does not export the symbol named here, so it is
     /// not an ONNX Runtime (or not one this crate understands).
-    MissingSymbol {
-        path: PathBuf,
-        symbol: &'static str,
-    },
+    MissingSymbol { path: PathBuf, symbol: &'static str },
     /// `OrtGetApiBase` returned NULL, which the C API never documents as legal.
     NullApiBase { path: PathBuf },
     /// The runtime cannot serve the C API version this crate was generated
@@ -515,6 +515,18 @@ static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 /// only the successful result is published.
 static INIT_LOCK: Mutex<()> = Mutex::new(());
 
+/// A library the loader will try, together with how it came to be tried.
+///
+/// The distinction is load-bearing, not bookkeeping: a candidate the user named
+/// outright and a candidate we guessed at must fail differently. See
+/// [`load_first_available`].
+#[derive(Debug, Clone)]
+struct Candidate {
+    path: PathBuf,
+    /// True only for a path the caller named outright, i.e. `ORT_DYLIB_PATH`.
+    explicit: bool,
+}
+
 /// Candidate library paths, in priority order. Explicit beats implicit.
 ///
 /// The design doc (section 4.2) lists four sources. Two are implemented here --
@@ -523,22 +535,68 @@ static INIT_LOCK: Mutex<()> = Mutex::new(());
 /// into `OUT_DIR` by `build.rs`, is deliberately NOT implemented: this plan
 /// removed downloading from `build.rs` entirely, and reintroducing it belongs
 /// with the execution-provider work where multiple packages must be selected.
-fn candidates() -> Vec<PathBuf> {
+fn candidates() -> Vec<Candidate> {
     let mut out = Vec::new();
     if let Ok(p) = std::env::var(ORT_DYLIB_PATH_ENV) {
         if !p.is_empty() {
-            out.push(PathBuf::from(p));
+            out.push(Candidate {
+                path: PathBuf::from(p),
+                explicit: true,
+            });
         }
     }
-    // Bare name: hands resolution to the OS loader search path.
-    out.push(PathBuf::from(if cfg!(windows) {
-        "onnxruntime.dll"
-    } else if cfg!(target_os = "macos") {
-        "libonnxruntime.dylib"
-    } else {
-        "libonnxruntime.so"
-    }));
+    // Bare name: hands resolution to the OS loader search path. Implicit, so a
+    // failure here is allowed to fall through to the next candidate -- there is
+    // no next candidate today, but the ordering rule is the point.
+    out.push(Candidate {
+        path: PathBuf::from(if cfg!(windows) {
+            "onnxruntime.dll"
+        } else if cfg!(target_os = "macos") {
+            "libonnxruntime.dylib"
+        } else {
+            "libonnxruntime.so"
+        }),
+        explicit: false,
+    });
     out
+}
+
+/// Try each candidate in order and return the first runtime that loads.
+///
+/// Split out of [`runtime()`] so the resolution policy can be exercised against
+/// a candidate list the test chooses, rather than only against whatever this
+/// machine's environment and search path happen to offer. `runtime()` adds the
+/// process-wide caching and nothing else.
+fn load_first_available(candidates: &[Candidate]) -> Result<Runtime, LoadError> {
+    let mut last: Option<LoadError> = None;
+    for candidate in candidates {
+        match Runtime::load_from(&candidate.path) {
+            Ok(rt) => return Ok(rt),
+            // A version mismatch is a definitive answer about a library that IS
+            // ONNX Runtime, not a reason to keep looking for another one.
+            Err(e @ LoadError::ApiVersion { .. }) => return Err(e),
+            // An explicit request that cannot be honoured is an error, not an
+            // invitation to guess. Naming a file and then silently loading a
+            // DIFFERENT one is the precise failure this loader exists to
+            // prevent -- it is how this crate came to link ONNX Runtime 1.8.1
+            // and execute the system's 1.17 DLL. So `ORT_DYLIB_PATH` is
+            // authoritative: if it is set and its library will not load, that
+            // is the answer, whatever the reason. The bare name is a fallback
+            // only for a caller who expressed no preference at all.
+            Err(e) if candidate.explicit => return Err(e),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(match last {
+        // Every candidate simply failed to open: report the whole list, which is
+        // more useful than the last OS error on its own.
+        Some(LoadError::Dlopen { .. }) | None => LoadError::NotFound {
+            tried: candidates.iter().map(|c| c.path.clone()).collect(),
+        },
+        // Something more specific happened (a library loaded but was not ORT);
+        // that diagnosis beats "not found".
+        Some(other) => other,
+    })
 }
 
 /// The process-wide runtime, loaded on first use.
@@ -558,25 +616,8 @@ pub fn runtime() -> Result<&'static Runtime, LoadError> {
         return Ok(rt);
     }
 
-    let tried = candidates();
-    let mut last: Option<LoadError> = None;
-    for path in &tried {
-        match Runtime::load_from(path) {
-            Ok(rt) => return Ok(RUNTIME.get_or_init(|| rt)),
-            // A version mismatch is a definitive answer about a library that IS
-            // ONNX Runtime, not a reason to keep looking for another one.
-            Err(e @ LoadError::ApiVersion { .. }) => return Err(e),
-            Err(e) => last = Some(e),
-        }
-    }
-    Err(match last {
-        // Every candidate simply failed to open: report the whole list, which is
-        // more useful than the last OS error on its own.
-        Some(LoadError::Dlopen { .. }) | None => LoadError::NotFound { tried },
-        // Something more specific happened (a library loaded but was not ORT);
-        // that diagnosis beats "not found".
-        Some(other) => other,
-    })
+    let rt = load_first_available(&candidates())?;
+    Ok(RUNTIME.get_or_init(|| rt))
 }
 
 #[cfg(test)]
@@ -703,6 +744,122 @@ mod tests {
             "the path must be the OS's answer, not a repeat of the request"
         );
         assert!(rt.api().CreateEnv.is_some());
+    }
+
+    /// `ORT_DYLIB_PATH` is authoritative. If the file it names will not load,
+    /// that is the answer -- the loader must not quietly go and find some other
+    /// ONNX Runtime, because loading a different library than the one that was
+    /// asked for is the exact failure this crate exists to prevent.
+    ///
+    /// The list here puts a runtime that genuinely loads *second*, so a pass
+    /// cannot come from "nothing would have loaded anyway", and then re-runs the
+    /// identical list with only the `explicit` flag flipped. The two halves
+    /// isolate the flag as the cause: same paths, same order, opposite outcome.
+    #[test]
+    fn an_explicit_candidate_that_fails_is_final_and_the_fallback_is_not_tried() {
+        let bogus = PathBuf::from("Z:/definitely/not/here/explicit-onnxruntime.dll");
+        let real = real_runtime_path();
+
+        let err = load_first_available(&[
+            Candidate {
+                path: bogus.clone(),
+                explicit: true,
+            },
+            Candidate {
+                path: real.clone(),
+                explicit: false,
+            },
+        ])
+        .expect_err("an explicitly named library that will not load must end the search");
+
+        match &err {
+            LoadError::Dlopen { path, .. } => assert_eq!(
+                path, &bogus,
+                "the error must name the file that was explicitly requested"
+            ),
+            other => panic!("expected Dlopen naming the explicit path, got {:?}", other),
+        }
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("explicit-onnxruntime.dll"),
+            "the message must name the explicitly requested file, got: {}",
+            msg
+        );
+
+        // Same paths, same order, only `explicit` flipped: the fallback IS tried
+        // now and the real runtime loads. So the refusal above came from the
+        // explicit marker, not from the fallback being unloadable.
+        let rt = load_first_available(&[
+            Candidate {
+                path: bogus,
+                explicit: false,
+            },
+            Candidate {
+                path: real.clone(),
+                explicit: false,
+            },
+        ])
+        .expect("an IMPLICIT candidate that fails must still fall through to the next");
+        assert!(
+            same_file(rt.path(), &real),
+            "the fallback loaded the wrong file: reported {}, expected {}",
+            rt.path().display(),
+            real.display()
+        );
+    }
+
+    /// `LoadError::NotFound` and its list-every-path `Display` arm, exercised for
+    /// real rather than asserted about.
+    ///
+    /// This is the "no ONNX Runtime anywhere" report: no explicit path was set,
+    /// so nothing is authoritative, and the OS search came up empty too. It
+    /// cannot be reproduced by pointing `ORT_DYLIB_PATH` at nothing (that is now
+    /// a definitive `Dlopen`) nor on a machine that has *any* `onnxruntime.dll`
+    /// on its search path -- which is why the candidate list is supplied here
+    /// instead of being taken from the environment.
+    #[test]
+    fn a_candidate_list_where_nothing_opens_reports_every_path_it_tried() {
+        let first = PathBuf::from("Z:/definitely/not/here/first-onnxruntime.dll");
+        let second = PathBuf::from("Z:/definitely/not/here/second-onnxruntime.dll");
+
+        let err = load_first_available(&[
+            Candidate {
+                path: first.clone(),
+                explicit: false,
+            },
+            Candidate {
+                path: second.clone(),
+                explicit: false,
+            },
+        ])
+        .expect_err("a candidate list where nothing opens must fail");
+
+        match &err {
+            LoadError::NotFound { tried } => assert_eq!(
+                tried,
+                &vec![first, second],
+                "NotFound must list every candidate, in the order they were tried"
+            ),
+            other => panic!("expected NotFound, got {:?}", other),
+        }
+
+        let msg = err.to_string();
+        assert!(
+            msg.contains("first-onnxruntime.dll") && msg.contains("second-onnxruntime.dll"),
+            "the message must name every path that was tried, got: {}",
+            msg
+        );
+        assert!(
+            msg.contains(", "),
+            "multiple candidates must be separated, got: {}",
+            msg
+        );
+        assert!(
+            msg.contains(ORT_DYLIB_PATH_ENV),
+            "the message must say how to fix it, got: {}",
+            msg
+        );
     }
 
     /// The mechanism behind [`Runtime::path`], tested without ONNX Runtime at

@@ -77,11 +77,22 @@ fn loads_the_library_named_by_ort_dylib_path() {
 
 #[test]
 fn reports_a_1_28_version_string() {
-    require_env();
+    let expected = PathBuf::from(require_env());
     // `unwrap_or_else` + Display, not `expect` + Debug: the whole point of
     // LoadError is an actionable message naming the file, and `expect` would
     // print the struct instead.
     let rt = loader::runtime().unwrap_or_else(|e| panic!("runtime should load: {}", e));
+    // Assert WHICH file answered before believing what it says about itself.
+    // `ORT_DYLIB_PATH` points into gitignored `third_party/`, so on a clone
+    // where the fetch step never ran this test would otherwise report a foreign
+    // runtime's version string as a pass -- the vendored copy never fetched, the
+    // suite green, and nothing to show for it.
+    assert!(
+        same_file(rt.path(), &expected),
+        "the version below would describe a DIFFERENT library: loaded {}, named {}",
+        rt.path().display(),
+        expected.display()
+    );
     assert!(
         rt.version().starts_with("1.28"),
         "expected a 1.28 runtime, got {:?}",
@@ -91,11 +102,19 @@ fn reports_a_1_28_version_string() {
 
 #[test]
 fn api_table_is_non_null_and_usable() {
-    require_env();
+    let expected = PathBuf::from(require_env());
     // `unwrap_or_else` + Display, not `expect` + Debug: the whole point of
     // LoadError is an actionable message naming the file, and `expect` would
     // print the struct instead.
     let rt = loader::runtime().unwrap_or_else(|e| panic!("runtime should load: {}", e));
+    // Same reason as above: a usable vtable proves nothing about the crate's
+    // invariant unless it is the vtable of the library that was named.
+    assert!(
+        same_file(rt.path(), &expected),
+        "the vtable below belongs to a DIFFERENT library: loaded {}, named {}",
+        rt.path().display(),
+        expected.display()
+    );
     // GetVersionString round-trips through the vtable, proving the table is real.
     assert!(!rt.version().is_empty());
     // And a vtable member is actually populated: an all-zero table would satisfy
@@ -106,8 +125,15 @@ fn api_table_is_non_null_and_usable() {
     );
 }
 
+/// Named for what it actually does. This goes through [`loader::Runtime::load_from`],
+/// which tries exactly one file and can only ever produce `LoadError::Dlopen`;
+/// it never builds a candidate list and never reaches `LoadError::NotFound`.
+/// The multi-candidate report is covered by the unit test
+/// `loader::tests::a_candidate_list_where_nothing_opens_reports_every_path_it_tried`,
+/// which supplies a candidate list rather than depending on this machine's
+/// search path.
 #[test]
-fn missing_library_reports_every_path_it_tried() {
+fn a_nonexistent_library_reports_the_path_it_tried() {
     let err = loader::Runtime::load_from(std::path::Path::new(
         "Z:/definitely/not/here/onnxruntime.dll",
     ))
@@ -132,12 +158,7 @@ fn missing_library_reports_every_path_it_tried() {
 fn a_library_that_is_not_onnx_runtime_is_refused() {
     let err = loader::Runtime::load_from(std::path::Path::new("kernel32.dll"))
         .expect_err("kernel32.dll is not ONNX Runtime and must not load as one");
-    assert!(
-        matches!(err, LoadError::MissingSymbol { .. }),
-        "expected MissingSymbol, got: {:?}",
-        err
-    );
-    // ISS-001 changed what "naming the library" means: the error now carries the
+    // BUG-001 changed what "naming the library" means: the error now carries the
     // file the OS RESOLVED (`C:\WINDOWS\System32\KERNEL32.DLL`), not the bare
     // name it was handed. So the identity of the file is asserted structurally
     // here, and the message check below is case-insensitive because the resolved
@@ -170,7 +191,7 @@ fn a_library_that_is_not_onnx_runtime_is_refused() {
     );
 }
 
-/// ISS-001: when a BARE library name is what gets loaded, `path()` must name the
+/// BUG-001: when a BARE library name is what gets loaded, `path()` must name the
 /// file the OS chose -- an absolute path to something that exists -- and not
 /// echo the bare name back.
 ///
