@@ -31,7 +31,10 @@ fn generate_bindings(_include_dir: &Path) {
 
 #[cfg(feature = "generate-bindings")]
 fn generate_bindings(include_dir: &Path) {
-    if !include_dir.join("onnxruntime/core/session/onnxruntime_c_api.h").exists() {
+    if !include_dir
+        .join("onnxruntime/core/session/onnxruntime_c_api.h")
+        .exists()
+    {
         panic!(
             "ONNX Runtime headers not found under {}.\n\
              The submodule is not checked out. Run:\n\
@@ -95,6 +98,8 @@ fn generate_bindings(include_dir: &Path) {
         .join("bindings.rs");
 
     std::fs::create_dir_all(out.parent().unwrap()).unwrap();
-    bindings.write_to_file(&out).expect("couldn't write bindings");
+    bindings
+        .write_to_file(&out)
+        .expect("couldn't write bindings");
     println!("cargo:warning=regenerated {}", out.display());
 }

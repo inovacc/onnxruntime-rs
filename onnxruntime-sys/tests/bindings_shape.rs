@@ -78,8 +78,9 @@ fn discover_binding_files() -> Vec<std::path::PathBuf> {
         let entries = std::fs::read_dir(&dir)
             .unwrap_or_else(|e| panic!("could not read dir {}: {e}", dir.display()));
         for entry in entries {
-            let entry = entry
-                .unwrap_or_else(|e| panic!("could not read a dir entry under {}: {e}", dir.display()));
+            let entry = entry.unwrap_or_else(|e| {
+                panic!("could not read a dir entry under {}: {e}", dir.display())
+            });
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
