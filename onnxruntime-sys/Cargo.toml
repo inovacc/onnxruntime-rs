@@ -17,6 +17,16 @@ keywords = ["neuralnetworks", "onnx", "bindings"]
 links = "onnxruntime"
 publish = false
 
+# bindings.rs is bindgen output that deliberately carries ONNX Runtime's own
+# Doxygen doc comments across from the C headers (kept ON PURPOSE so this
+# crate doubles as a readable reference for the ORT C API - do not pass
+# `.generate_comments(false)` to bindgen to "fix" this). rustdoc, however,
+# mistakes an indented block inside one of those upstream comments for a Rust
+# code fence and tries to compile it as a doctest, which it never was and
+# isn't. Disable doctests for this crate rather than stripping the comments.
+[lib]
+doctest = false
+
 [dependencies]
 libloading = "0.8"
 
