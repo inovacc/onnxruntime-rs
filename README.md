@@ -1,6 +1,6 @@
 # onnxruntime-rs
 
-<!-- rev:002 (RFC 3339) 2026-08-05T21:48:13Z -->
+<!-- rev:003 (RFC 3339) 2026-08-05T21:58:03Z -->
 
 Rust bindings to [Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime)
 C API, targeting **ONNX Runtime 1.28.0**.
@@ -101,12 +101,17 @@ that binding generation (the optional `generate-bindings` feature) reads from
 `third_party/onnxruntime/include/onnxruntime/core/session/`. **Nothing builds
 ONNX Runtime from source** — the default build does not even need this step.
 
-**This is not a small download.** `.gitmodules` sets `shallow = true`, so the
-command above performs a depth-1 clone rather than fetching the upstream
-repository's full history; even so, expect roughly **1–2 GB and 1–3 minutes**
-on a typical connection, because only ~24% of what gets checked out
-(`include/`) is ever read. If that size and time comes as a surprise, that
-surprise is the entire reason this paragraph exists.
+**This is not a small download.** `.gitmodules` sets `shallow = true`, which
+does help — measured at **~1.3 GB and ~2 minutes**, versus **~2.1 GB and
+~2.4 minutes** without it (a real ~38% size / ~19% time reduction) — but it is
+**not** a true depth-1 clone: because the submodule pins a specific commit
+rather than a branch or tag tip, GitHub's server still transfers a large slice
+of history for that commit rather than truncating to one. So still expect a
+multi-gigabyte, multi-minute step on a typical connection, because only ~24%
+of what gets checked out (`include/`) is ever read, and the file count checked
+out is essentially unchanged either way (~10,650 files) — `shallow` shrinks
+the git history transferred, not the working tree. If that size and time comes
+as a surprise, that surprise is the entire reason this paragraph exists.
 
 **Windows note:** `microsoft/onnxruntime` contains paths deep enough to exceed
 Windows' 260-character `MAX_PATH` limit (e.g. under `csharp/` and
