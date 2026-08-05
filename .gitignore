@@ -7,3 +7,7 @@
 
 # Scratch / working area
 /tmp/
+
+# SDD progress ledger (scratch)
+.superpowers/
+
