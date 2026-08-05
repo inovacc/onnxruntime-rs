@@ -133,8 +133,15 @@ fn bindings_declare_no_linkable_functions_or_statics() {
 
     let is_extern_block_opener = |line: &str| {
         let line = line.strip_prefix("unsafe ").unwrap_or(line).trim();
-        line.ends_with('{')
-            && line
+        if !line.ends_with('{') {
+            return false;
+        }
+        // Explicit-ABI openers: `extern "C" {`, `extern "stdcall" {`, ...
+        // Bare-ABI opener: `extern {` (equivalent to `extern "C" {`), which
+        // bindgen 0.72 never emits but a hand-edit or a future bindgen
+        // version could -- still valid Rust, and still must be scanned.
+        line == "extern {"
+            || line
                 .strip_prefix("extern \"")
                 .is_some_and(|rest| rest.contains('"'))
     };
