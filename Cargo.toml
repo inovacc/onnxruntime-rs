@@ -27,15 +27,22 @@ bindgen = "0.72"
 
 # A crate that exists to be read as a reference for unsafe FFI has to hold itself
 # to the rules it is demonstrating.
+#
+# Both lints below are `deny`, not `warn`. Nothing else in this repo escalates a
+# warning to a build failure -- there is no `-D warnings`, no `#![deny(...)]` in
+# source, and no CI (out of scope by standing rule) -- so `warn` alone could be
+# violated by a future change that lands anyway. `deny` is deliberately stricter
+# than the edition default specifically because nothing else here backstops it.
 [workspace.lints.rust]
-# Edition 2021 does not make an `unsafe fn` body require inner `unsafe` blocks;
-# this asks for them anyway, so each unsafe operation carries its own SAFETY note
-# rather than one blanket claim over a whole function. Edition 2024 makes this the
-# default, so turning it on now means the edition move changes nothing here.
-unsafe_op_in_unsafe_fn = "warn"
+# This asks every `unsafe fn` body to carry inner `unsafe` blocks around each
+# individual operation, rather than one blanket claim over the whole function.
+# Edition 2024 (this crate's edition, see :15) already makes `warn` the default
+# level for this lint, so turning it on at `warn` would have changed nothing;
+# `deny` genuinely tightens it beyond the edition default.
+unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 # Every `unsafe` block must say why it is sound. This is the lint the narrow
 # `#![allow(clippy::type_complexity)]` in onnxruntime-sys/src/lib.rs exists to
 # protect: a blanket `allow(clippy::all)` would have silenced this one too.
-undocumented_unsafe_blocks = "warn"
+undocumented_unsafe_blocks = "deny"

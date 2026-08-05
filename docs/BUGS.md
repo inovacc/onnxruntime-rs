@@ -1,6 +1,6 @@
 # Bugs
 
-<!-- rev:002 (RFC 3339) 2026-08-05T20:39:36Z -->
+<!-- rev:003 (RFC 3339) 2026-08-05T20:56:00Z -->
 
 Known **defects** — behaviour that is wrong and should be fixed. Constraints
 accepted on purpose, or imposed by the platform, belong in `docs/ISSUES.md`.
@@ -127,9 +127,10 @@ search-order limitation that remains on the bare-name path itself.
 
 ## BUG-002 — `documentation` in `onnxruntime-sys/Cargo.toml` points at a different crate
 
-**Status:** OPEN — found, not fixed, deliberately
+**Status:** RESOLVED in fix pass 1 (Task 5 review)
 **Area:** `onnxruntime-sys/Cargo.toml`
 **Found:** Task 5 (edition and dependency migration), self-review
+**Resolved:** Task 5 fix pass 1 — the `documentation` line was deleted
 
 ### What is wrong
 
@@ -169,3 +170,12 @@ Two reasons, both about who gets to decide:
 
 Either delete the `documentation` line, or set it to whatever location this
 project will actually serve its docs from. One line either way.
+
+### Resolution
+
+The `documentation` line was deleted from `onnxruntime-sys/Cargo.toml`. The
+crate is `publish = false`, so the field served nothing, and deleting needs no
+decision about crate identity — unlike `authors`, which stays open (see above:
+it still names only the original upstream author, a separate question about
+current-maintainer attribution, not about a broken link). `homepage` is
+unaffected and continues to point at the real `inovacc` repository.

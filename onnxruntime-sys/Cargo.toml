@@ -4,7 +4,6 @@ version = "0.0.14"
 authors = ["Nicolas Bigaouette <nbigaouette@elementai.com>"]
 
 description = "Unsafe wrapper around Microsoft's ONNX Runtime"
-documentation = "https://docs.rs/onnxruntime-sys"
 homepage = "https://github.com/inovacc/onnxruntime-rs"
 readme = "../README.md"
 

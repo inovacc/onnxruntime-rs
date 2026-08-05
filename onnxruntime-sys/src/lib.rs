@@ -24,6 +24,13 @@
 // `clippy::undocumented_unsafe_blocks`, the lint this crate most wants on.
 #![allow(clippy::type_complexity)]
 
+// `include!`, deliberately, not `mod generated; pub use generated::*;` (or a
+// `#[path]` module). rustfmt formats source it reaches by following `mod`
+// declarations; it does not follow `include!`. That is the only reason
+// `cargo fmt --all` leaves the ~784 KB of generated bindings untouched instead
+// of reformatting machine output on every run. Converting this to a `mod`
+// would silently remove that guardrail -- do not "clean this up" without
+// deciding to accept rustfmt rewriting src/generated/bindings.rs.
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/src/generated/bindings.rs"
