@@ -3,9 +3,13 @@
 #
 # The tests still FAIL LOUDLY rather than skip when no runtime is there: this file
 # only removes the per-shell ceremony after the documented fetch step, it does not
-# make a missing runtime survivable. If the file below is absent, the loader falls
-# through to the OS search path and whatever it finds must still clear the C API
-# version floor -- which is exactly the check this crate exists to perform.
+# make a missing runtime survivable. Setting ORT_DYLIB_PATH at all -- here or in the
+# shell -- makes that path FINAL: if the file below is absent or will not load, the
+# loader reports it by name and stops. It does NOT fall through to the OS search
+# path, because silently executing whichever onnxruntime.dll happened to be found
+# there is the exact failure this crate exists to prevent. The OS search path is
+# only ever consulted when ORT_DYLIB_PATH is unset, and whatever it turns up must
+# still clear the C API version floor.
 #
 # force = false (Cargo's default, spelled out here because it is load-bearing):
 # "the variables specified will not override values that already exist in the
