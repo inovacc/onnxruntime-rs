@@ -163,8 +163,13 @@ mod win {
     //   DWORD GetModuleFileNameW(HMODULE hModule, LPWSTR lpFilename, DWORD nSize);
     //
     // `HMODULE` is a pointer-sized handle; `isize` is its representation here
-    // and is exactly what `libloading::os::windows::Library::into_raw` returns,
-    // so the two agree by construction rather than by coincidence.
+    // and is exactly what `libloading::os::windows::Library::into_raw` returns
+    // for the pinned libloading 0.8.9, where `HMODULE` is a private `isize`
+    // alias. That alias carries no published stability contract, so the
+    // agreement is not guaranteed by construction -- it is an agreement that
+    // holds and that this crate depends on. It is safe to depend on only because
+    // a change would be a type error at the `into_raw` call site below, i.e. a
+    // compile failure, never a silently mis-sized handle.
     // `unsafe extern` rather than a bare `extern`: from edition 2024 the block
     // itself must be marked unsafe, because declaring a foreign signature is
     // where the ABI claim is made and getting it wrong is unsound at every call
@@ -600,6 +605,17 @@ fn load_first_available(candidates: &[Candidate]) -> Result<Runtime, LoadError> 
         },
         // Something more specific happened (a library loaded but was not ORT);
         // that diagnosis beats "not found".
+        //
+        // KNOWN LIMITATION, stated rather than implied: `last` keeps only the
+        // MOST RECENT implicit failure, not the most specific one. So a
+        // `MissingSymbol` or `NullApiBase` from an earlier implicit candidate is
+        // overwritten by a later `Dlopen` and this arm never sees it -- the
+        // report degrades to `NotFound`, losing the better diagnosis. That
+        // cannot happen today, because there is exactly one implicit candidate
+        // (the bare name) and an explicit failure returns immediately above. It
+        // becomes reachable the moment spec section 4.2's additional resolution
+        // sources land, and the fix then is to rank the retained error rather
+        // than to keep the last one. Tracked in docs/BACKLOG.md (BL-001).
         Some(other) => other,
     })
 }
@@ -638,7 +654,7 @@ mod tests {
             // style rather than necessity -- it is kept because the surrounding
             // messages are all positional and a mix reads worse than either.
             _ => panic!(
-                "{} is not set. Run .scripts/00-B_fetch_ort_runtime.ps1 and point \
+                "{} is not set. Run scripts/fetch-ort-runtime.ps1 and point \
                  the variable at the onnxruntime.dll it unpacks.",
                 ORT_DYLIB_PATH_ENV
             ),

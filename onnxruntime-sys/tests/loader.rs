@@ -7,7 +7,7 @@
 //! when it could not run proves nothing, and "nothing was actually exercised"
 //! is precisely the failure mode this crate exists to make impossible.
 //!
-//! Fetch a runtime with `.scripts/00-B_fetch_ort_runtime.ps1` and then just run
+//! Fetch a runtime with `scripts/fetch-ort-runtime.ps1` and then just run
 //! `cargo test -p onnxruntime-sys`: the repo's `.cargo/config.toml` points
 //! `ORT_DYLIB_PATH` at the fetched copy, so no per-shell setup is needed. Cargo
 //! does not override a variable that is already set, so
@@ -31,7 +31,7 @@ fn require_env() -> String {
         Ok(p) if !p.is_empty() => p,
         _ => panic!(
             "{} is not set, so there is no real ONNX Runtime to test the loader \
-             against. Run .scripts/00-B_fetch_ort_runtime.ps1 and set the variable \
+             against. Run scripts/fetch-ort-runtime.ps1 and set the variable \
              to the onnxruntime.dll it unpacks. This test fails rather than skips \
              on purpose -- a skipped test would report success without having \
              loaded anything.",

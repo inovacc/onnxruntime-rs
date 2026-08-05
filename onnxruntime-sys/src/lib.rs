@@ -5,9 +5,17 @@
 //! This crate has **no link-time dependency on ONNX Runtime**. `OrtGetApiBase`
 //! is the only symbol ever resolved by name, and [`loader`] resolves it
 //! dynamically through `libloading`; every other entry point arrives as a
-//! function-pointer field on the [`OrtApi`] vtable it returns. That is what
-//! makes it impossible for the version this crate was built against and the
-//! version the process actually executes to disagree.
+//! function-pointer field on the [`OrtApi`] vtable it returns. Because there is
+//! no linked version, the linked version and the loaded version cannot disagree
+//! -- the failure this design removes.
+//!
+//! That is *not* the same as the built-against version and the executed version
+//! agreeing, and this crate does not claim it. These bindings are generated from
+//! the v28 headers; the runtime that answers may serve v28 or anything newer,
+//! and a newer `OrtApi` is a superset, so that direction is fine. What rules out
+//! the unsafe direction is [`loader`]'s hard **API-version floor**: a runtime
+//! serving below [`ORT_API_VERSION`] is refused by name and version rather than
+//! called through a vtable it is too short to fill.
 
 #![allow(non_upper_case_globals)]
 #![allow(non_camel_case_types)]

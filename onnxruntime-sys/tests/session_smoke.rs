@@ -35,7 +35,7 @@
 //! not falsifiable in this repo.
 //!
 //! Requires `ORT_DYLIB_PATH`. The repo's `.cargo/config.toml` already points it
-//! at the copy fetched by `.scripts/00-B_fetch_ort_runtime.ps1`, so
+//! at the copy fetched by `scripts/fetch-ort-runtime.ps1`, so
 //! `cargo test -p onnxruntime-sys` needs no per-shell setup. Setting the
 //! variable in the shell overrides that (`force = false`), and an explicit path
 //! that will not load is fatal -- the loader does not fall through to the OS
@@ -63,9 +63,14 @@ const INPUT: [f32; 12] = [
     1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0,
 ];
 
-/// What the runtime returns for [`INPUT`], confirmed by running it and reading
-/// the numbers back rather than by reasoning about the model
-/// (`.scripts/110-B_run_session_smoke.out.txt`).
+/// What the model's operator is *defined* to produce for [`INPUT`] -- derived
+/// below from nearest-neighbour 2x upsampling, not recorded from this crate's
+/// own output. Each of the 48 values is re-derivable by hand from
+/// `out[h][w][c] = in[h / 2][w / 2][c]`, which is what makes this an oracle
+/// rather than a transcript: a self-comparison against whatever the runtime
+/// happened to print would prove nothing about intent. (The run that agreed with
+/// it is recorded in `.scripts/110-B_run_session_smoke.out.txt`; agreement is
+/// the observation, the derivation below is the reason.)
 ///
 /// `upsample.onnx` is a Keras `UpSampling2D(size=2)` exported by tf2onnx (the
 /// generating script is quoted in `onnxruntime/tests/integration_tests.rs`),
@@ -101,13 +106,13 @@ unsafe fn check(api: &sys::OrtApi, status: *mut sys::OrtStatus, what: &str) {
     if status.is_null() {
         return;
     }
-    // The inner `unsafe` blocks are deliberate. The edition alone would not
-    // require them -- an `unsafe fn` body is implicitly unsafe before edition
-    // 2024 -- but they keep one SAFETY justification attached to each unsafe
-    // operation instead of one blanket claim over the whole function, and they
-    // are what `unsafe_op_in_unsafe_fn` requires. That lint is set to `warn` in
-    // the workspace's `[workspace.lints.rust]` regardless of edition, so this
-    // shape is required here today. rustc does not flag them as `unused_unsafe`.
+    // The inner `unsafe` blocks are deliberate. They keep one SAFETY
+    // justification attached to each unsafe operation instead of one blanket
+    // claim over the whole function, and they are what `unsafe_op_in_unsafe_fn`
+    // requires. This crate is edition 2024 (Cargo.toml:15), which already makes
+    // that lint warn by default, and the workspace escalates it to `deny`
+    // (Cargo.toml:42) -- so omitting them is a build failure here, not a style
+    // preference. rustc does not flag them as `unused_unsafe`.
     //
     // SAFETY: `status` was checked non-null just above and came from `api`, so
     // `GetErrorMessage` may read it. The pointer it returns is a NUL-terminated

@@ -1,15 +1,23 @@
 # The loader tests need a real ONNX Runtime to load. Point at the copy fetched by
-# .scripts/00-B_fetch_ort_runtime.ps1 so `cargo test` works without per-shell setup.
+# scripts/fetch-ort-runtime.ps1 so `cargo test` works without per-shell setup.
 #
 # The tests still FAIL LOUDLY rather than skip when no runtime is there: this file
 # only removes the per-shell ceremony after the documented fetch step, it does not
-# make a missing runtime survivable. Setting ORT_DYLIB_PATH at all -- here or in the
-# shell -- makes that path FINAL: if the file below is absent or will not load, the
-# loader reports it by name and stops. It does NOT fall through to the OS search
-# path, because silently executing whichever onnxruntime.dll happened to be found
-# there is the exact failure this crate exists to prevent. The OS search path is
-# only ever consulted when ORT_DYLIB_PATH is unset, and whatever it turns up must
-# still clear the C API version floor.
+# make a missing runtime survivable. Setting ORT_DYLIB_PATH to a NON-EMPTY value --
+# here or in the shell -- makes that path FINAL: if the file below is absent or
+# will not load, the loader reports it by name and stops. It does NOT fall through
+# to the OS search path, because silently executing whichever onnxruntime.dll
+# happened to be found there is the exact failure this crate exists to prevent.
+#
+# The one case that is NOT final is an EMPTY value. src/loader.rs skips an empty
+# ORT_DYLIB_PATH and treats it as "not configured", which is the conventional
+# reading -- and because `force = false` below does not override a variable that
+# already exists in the environment, an empty-but-present `ORT_DYLIB_PATH` in the
+# shell defeats the assignment below and lets the bare-name candidate run. So
+# "set at all" is not the rule; "set and non-empty" is (src/loader.rs:12-13).
+#
+# The OS search path is therefore consulted when ORT_DYLIB_PATH is unset OR empty,
+# and whatever it turns up must still clear the C API version floor.
 #
 # force = false (Cargo's default, spelled out here because it is load-bearing):
 # "the variables specified will not override values that already exist in the
