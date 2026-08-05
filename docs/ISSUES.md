@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:003 (RFC 3339) 2026-08-05T19:05:05Z -->
+<!-- rev:004 (RFC 3339) 2026-08-05T20:39:36Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -71,3 +71,48 @@ call, not the library's: ship the runtime in a directory only administrators can
 write to, sign the DLL and verify it, or link the application with
 `/DEPENDENTLOADFLAG` / call `SetDefaultDllDirectories` to narrow the search order
 process-wide.
+
+---
+
+## ISS-003 — `links = "onnxruntime"` names a library this crate never links
+
+**Status:** OPEN — accepted by explicit decision, not an oversight
+**Area:** `onnxruntime-sys/Cargo.toml`
+**Recorded:** Task 5 (edition and dependency migration)
+
+### What it is
+
+The manifest declares `links = "onnxruntime"`. Cargo's documented meaning for
+that key is "this package links to the native library *onnxruntime*", and this
+package does not: `build.rs` emits no `cargo:rustc-link-lib` and no
+`cargo:rustc-link-search`, and the runtime is opened at run time by
+`src/loader.rs` through a single by-name `libloading` lookup of `OrtGetApiBase`.
+Removing the whole link-time dependency is the point of the design, and
+`tests/bindings_shape.rs::bindings_declare_no_linkable_functions_or_statics`
+fails the build if it ever comes back.
+
+So the key is, on its face, a claim that is not true.
+
+### Why it is kept anyway
+
+`links` carries a second guarantee that has nothing to do with linking: **Cargo
+refuses to build a dependency graph containing two packages that declare the same
+`links` value.** That is the only mechanism Cargo offers to enforce it.
+
+This crate needs exactly that. ONNX Runtime's `Env` is process-global, and two
+independently-vendored copies of these bindings inside one binary is a bug —
+one that would otherwise surface as a confusing runtime failure rather than as a
+build error naming both offenders. `links` turns it into the build error.
+
+### Status of the disagreement
+
+Two reviewers have flagged the key as misleading, and the criticism is correct on
+its own terms. It was nevertheless kept as a deliberate human decision: the
+one-crate-per-graph enforcement is worth more than the tidiness of the key's
+nominal meaning. `onnxruntime-sys/Cargo.toml` carries a comment saying so at the
+declaration itself.
+
+This entry exists so the next reviewer to notice it lands on the decision rather
+than re-opening it. If it is ever revisited, the thing to replace it with is
+another way to make a duplicated `OrtApi` vtable a **build**-time failure — not
+simply deleting the key.

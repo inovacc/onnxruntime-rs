@@ -1,6 +1,6 @@
 # Bugs
 
-<!-- rev:001 (RFC 3339) 2026-08-05T19:05:05Z -->
+<!-- rev:002 (RFC 3339) 2026-08-05T20:39:36Z -->
 
 Known **defects** — behaviour that is wrong and should be fixed. Constraints
 accepted on purpose, or imposed by the platform, belong in `docs/ISSUES.md`.
@@ -122,3 +122,50 @@ Reaching this observation now requires deliberately clearing `ORT_DYLIB_PATH`:
 since fix pass 2, an explicitly named library that fails to load is fatal and the
 bare-name fallback is not tried at all. See ISS-002 in `docs/ISSUES.md` for the
 search-order limitation that remains on the bare-name path itself.
+
+---
+
+## BUG-002 — `documentation` in `onnxruntime-sys/Cargo.toml` points at a different crate
+
+**Status:** OPEN — found, not fixed, deliberately
+**Area:** `onnxruntime-sys/Cargo.toml`
+**Found:** Task 5 (edition and dependency migration), self-review
+
+### What is wrong
+
+The manifest carries:
+
+```toml
+documentation = "https://docs.rs/onnxruntime-sys"
+```
+
+That URL serves the **upstream published** `onnxruntime-sys` — version 0.0.14
+against ONNX Runtime 1.8, with the linked-not-loaded design this fork exists to
+replace. It is not documentation for this code.
+
+The field is also unreachable from this crate's own side: `publish = false`, so
+this crate is never uploaded and never gets a docs.rs page of its own. So the
+link cannot become correct by waiting; it is a pointer at someone else's crate
+that happens to share a name.
+
+Nothing breaks — the field is metadata that only a reader of the manifest or a
+registry front-end consumes, and there is no registry here. The defect is that a
+reader following it is sent to a description of different software.
+
+### Why it was not just fixed
+
+Two reasons, both about who gets to decide:
+
+1. The Task 5 brief specified this `[package]` block field-for-field, including
+   this line. Silently deviating from a brief on a field that asserts crate
+   *identity* is the wrong default even when the deviation looks obviously right.
+2. The right replacement is a decision, not a lookup: drop the field, point it at
+   the repository, or point it at a docs location this project intends to publish
+   later. `authors` has the same shape of question — it still names only the
+   original upstream author, which is correct attribution for a fork but says
+   nothing about who maintains it now.
+
+### Fix when decided
+
+Either delete the `documentation` line, or set it to whatever location this
+project will actually serve its docs from. One line either way.
