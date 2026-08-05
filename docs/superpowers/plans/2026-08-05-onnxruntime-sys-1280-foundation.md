@@ -14,7 +14,12 @@
 - Bindings are generated from `third_party/onnxruntime` pinned at tag **v1.28.0**, commit `da9b5e364c465de65c49d91e696cd6485270757f`. Never from a downloaded archive.
 - `ORT_API_VERSION` is **28** (`third_party/onnxruntime/include/onnxruntime/core/session/onnxruntime_c_api.h:43`). This is a hard floor — an older runtime is refused, never silently accepted.
 - All C enums use `bindgen::EnumVariation::NewType { is_bitfield: false, is_global: false }`. Rust `enum` representation is forbidden for FFI types.
-- `ORT_API_CALL` expands to `__stdcall` on Windows (`onnxruntime_c_api.h:92`). Rust FFI signatures use `extern "system"`.
+- `ORT_API_CALL` expands to `__stdcall` on Windows (`onnxruntime_c_api.h:92`).
+  **Hand-written** FFI signatures use `extern "system"`, which lowers to the C ABI on
+  x86_64-windows and to stdcall on i686 — so one spelling is correct on every Windows target.
+  **Generated** bindings are not held to that spelling: bindgen emits the target-correct ABI
+  itself, which on x86_64-windows is `extern "C"` because `__stdcall` is a no-op there, and
+  would be `extern "stdcall"` on i686. Do not "fix" generated `extern "C"` into `extern "system"`.
 - The `onnxruntime` safe crate is **temporarily out of the workspace** for this plan. It is written against ORT 1.8 semantics and will be rebuilt in Plan 2. Do not attempt to repair it here.
 - Never run `cargo publish`. Both crates carry `publish = false`.
 - No CI, release workflow, packaging, or badges in this plan.
