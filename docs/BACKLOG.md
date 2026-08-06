@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:006 (RFC 3339) 2026-08-06T13:45:31Z -->
+<!-- rev:007 (RFC 3339) 2026-08-06T17:05:12Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -396,6 +396,73 @@ as a numeric oracle, not as a soundness argument.
 
 This was never a soundness question. `F16` and `Bf16` were sound as they stood;
 this was usability.
+
+---
+
+### BL-020 — `SynchronizeBoundInputs` / `SynchronizeBoundOutputs` are bound in `-sys` but not wrapped
+
+**Status:** OPEN — deferred; purely additive
+**Area:** `onnxruntime/src/io_binding.rs`; bound at
+`onnxruntime-sys/src/generated/windows/x86_64/bindings.rs:2991-2995`
+**Found:** Plan 3 T2-05/T2-06 self-review
+
+`IoBinding` wraps ten of the twelve `OrtIoBinding` members. The two it does not
+are the synchronisation barriers, which ONNX Runtime documents as "necessary for
+some providers, such as cuda, in case the system that allocated bound memory
+operated on a different stream" and as "provider specific and could be a no-op"
+(`bindings.rs:2990`). On the CPU execution provider — the only one this crate can
+reach, and the only one anything here has been measured against — `SyncProviders`
+skips every CPU node (`IOBinding.cc:50-69`), so both calls do nothing.
+
+Wrapping them now would add public API that no test in this repository can
+exercise for effect. They belong with the first execution provider that needs
+them, which is also the first point at which "did the barrier do anything?" is a
+question that can be answered rather than asserted.
+
+---
+
+### BL-021 — a failed `BindInput`/`BindOutput` leaves ONNX Runtime's name→index map inconsistent, so this crate clears the whole side
+
+**Status:** ACCEPTED — worked around; the workaround is observable and documented
+**Area:** `onnxruntime/src/io_binding.rs` (`bind_input`, `bind_output`,
+`bind_input_output`, `bind_output_to_device`); upstream
+`onnxruntime/core/session/IOBinding.cc:14-42`, `:90-104`
+**Found:** Plan 3 T2-05 design
+
+`IOBinding::BindInput` inserts into `mapped_feed_names_` **before** it can fail:
+
+```cpp
+auto it = mapped_feed_names_.emplace(name, feed_names_.size());   // :15
+...
+ORT_RETURN_IF_ERROR(utils::CopyOneInputAcrossDevices(...));       // :33  <- can return
+add_or_replace(new_mlvalue);                                      // :34
+```
+
+If the copy fails, the map holds `name -> feed_names_.size()` while `feeds_`
+never grew. A **later** successful bind of the same name then takes the
+`it.second == false` branch and writes `feeds_[index]` at an index one past the
+end. The `ORT_ENFORCE` at `:39` that would have caught the divergence is never
+reached on the failing path.
+
+This crate does not rely on that not happening. Every bind that the runtime
+rejects is followed by `ClearBoundInputs` / `ClearBoundOutputs`, which reset the
+name vector, the value vector and the map together (`:44-48`, `:106-111`), and
+the corresponding retained `Value`s are released. The cost is that an unrelated
+binding of the same kind is discarded along with the failed one; that is stated
+in `bind_input`'s and `bind_output`'s `# Errors` sections, and it is observable —
+`input(name)` returns `None` afterwards.
+
+The realistic cause of a rejected bind, a name the graph does not declare, cannot
+reach the runtime at all: names are checked against the session's own input and
+output lists first and reported as `UnknownInputName` / `UndeclaredOutput`
+(`tests/io_binding.rs::a_name_the_model_does_not_declare_is_refused`). What is
+left is device-copy failure, which no CPU-only configuration can produce, so the
+clearing path has **not** been observed firing. That is worth saying plainly:
+the workaround is reasoned from the upstream source, not measured.
+
+Not filed as a bug against this crate, because the crate's behaviour is correct;
+it is filed here so that a future reader knows why the clearing exists and does
+not "simplify" it away.
 
 ---
 

@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:011 (RFC 3339) 2026-08-06T16:25:07Z -->
+<!-- rev:012 (RFC 3339) 2026-08-06T17:06:44Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -325,10 +325,13 @@ would read.
 
 ## ISS-006 — accepted limitations of pre-allocated outputs (`Session::run_into`, Plan 3 / T2-04)
 
-**Status:** OPEN — accepted; both are deliberate, and both are additive to relax
+**Status:** OPEN — accepted for `run_into`. The **aliasing** half is no longer a
+capability gap in the crate: T2-05/T2-06 made it expressible through
+`IoBinding::bind_input_output`, and it stays listed here because `run_into`
+itself is unchanged
 **Area:** `onnxruntime/src/session.rs` (`run_into`, `run_into_with_options`,
 `validate_preallocated_outputs`)
-**Recorded:** T2-04
+**Recorded:** T2-04; aliasing half closed in T2-05/T2-06
 
 ### An earlier inference *output* may not be supplied as an output buffer
 
@@ -351,20 +354,49 @@ crate's conservatism, not the runtime's rule. Nothing is lost by it — a
 `from_vec` buffer serves the reuse case exactly — and relaxing it later is a
 backwards-compatible change while adding it later would not be.
 
-### One `Value` cannot be both an input and an output of the same call
+### One `Value` cannot be both an input and an output of the same call — **through `run_into`**
 
 `run_into` takes inputs as `&Value` and outputs as `&mut Value`, so the borrow
 checker refuses to let one `Value` be both. ONNX Runtime **does** accept that
 aliasing — T2-00's Q3 measured a genuine in-place KV cache through plain `Run`
-on a `past_present_share_buffer` graph — so this is a capability the runtime has
-and this API does not expose.
+on a `past_present_share_buffer` graph — so through this entry point it is a
+capability the runtime has and the API does not expose.
 
-It is accepted because the alternative is a shared-borrow API in which a live
-`try_view` could coexist with the runtime writing through the same pointer, and
-because the C API nowhere sanctions the aliasing that would justify the risk.
-An in-place cache therefore needs a shape this crate does not yet have; it is a
-question for the `IoBinding` tasks or for a later, deliberately designed
-aliasing API, not something to reach by loosening `run_into`'s borrows.
+It is accepted **for `run_into`** because the alternative is a shared-borrow API
+in which a live `try_view` could coexist with the runtime writing through the
+same pointer, and because the C API nowhere sanctions the aliasing that would
+justify the risk. That reasoning is unchanged, and `run_into`'s signature is
+unchanged.
+
+**The capability itself is no longer missing from the crate.** T2-04 recorded
+that "an in-place cache therefore needs a shape this crate does not yet have; it
+is a question for the `IoBinding` tasks". T2-05/T2-06 built that shape:
+
+```rust
+binding.bind_input_output("past_k", "present_k", cache)?;
+```
+
+`IoBinding::bind_input_output` takes the tensor **by value**, so the binding owns
+it and no second Rust reference to the buffer exists for the runtime's write to
+race — the exact hazard the `run_into` refusal exists to prevent, removed by
+ownership rather than by loosening a borrow. `run(&mut self)` keeps a
+`BoundOutputs` from an earlier run from being alive across a later one.
+
+Measured, not asserted: `tests/io_binding.rs::an_in_place_kv_cache_through_one_binding`
+drives three decode steps on `dmmha_self_attn.onnx` (`past_present_share_buffer=1`)
+with one buffer serving as `past_k` and `present_k`, and the sentinel count falls
+`256 -> 192 -> 128 -> 64` — exactly `num_heads (2) x head_size (32) = 64` cells per
+step, one position row, in place, with no second buffer and no copy. The buffer
+address is re-checked every step. It is `#[ignore]`d only because the fixture
+lives in the `third_party/` submodule, which the default `cargo test` must not
+need.
+
+The three conditions T2-00 attached to that result still bound it and must not be
+dropped when it is quoted: the graph has to declare the input and the output at
+the **same** shape (a plain growing cache does not qualify), it was measured on
+the **CPU** execution provider only, and the **C API nowhere sanctions the
+aliasing** — ONNX Runtime 1.28.0 does it, which is a measurement and not a
+guarantee.
 
 ### Exact shape is a runtime check, in two places
 
