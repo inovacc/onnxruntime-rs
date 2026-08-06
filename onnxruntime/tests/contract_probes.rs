@@ -1415,6 +1415,33 @@ fn slot_state(owned: *mut sys::OrtValue, after: *mut sys::OrtValue) -> String {
 /// `1..=7`. That is a property of the loop, not of the model. This one runs until
 /// the runtime refuses, a wall-clock budget expires, or [`MAX_STEPS`] is reached,
 /// and reports which of the three happened.
+///
+/// # The measured answer, because T2-07 is bounded by it
+///
+/// **Eight steps succeed**, taking `past_seq_len` from 0 to 8. The ninth call
+/// fails, and the loop stops because the *model* refused rather than because of
+/// any bound of its own — `MAX_STEPS` is 4096:
+///
+/// ```text
+/// step 8 FAILED after 8 successful steps
+///   Non-zero status code returned while running Gather node. Name:'Gather_31'
+///   Status Message: indices element out of data bounds, idx=8 must be within
+///   the inclusive range [-8,7]
+/// ```
+///
+/// The bound of 8 is measured twice, independently. From the runtime: the range
+/// `[-8,7]` in the error above. From the model file, parsed directly
+/// (`.scripts/12-D_inspect_gpt2_past_graph.py`): `Gather_31`'s data input is the
+/// initializer `wpe.weight_resize`, `FLOAT [8, 4]` — the only initializer in the
+/// graph with a leading dimension of 8 — and all twelve layers additionally carry
+/// `h.N.attn.bias_resize FLOAT [1, 1, 8, 8]`.
+///
+/// What that 8-row initializer *represents* is deliberately not asserted here.
+/// The load-bearing fact is the bound, and the bound is what was measured.
+///
+/// **Consequence for T2-07:** a decode integration test on this fixture must stay
+/// at or below eight steps, or assert the failure at step 8 on purpose. The limit
+/// belongs to the fixture, not to this crate.
 #[test]
 #[ignore = "T2-00 contract probe; run with --ignored — needs the third_party/onnxruntime submodule"]
 fn q4_gpt2_past_step_ceiling() {
