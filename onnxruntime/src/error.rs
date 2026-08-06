@@ -123,6 +123,54 @@ pub enum OrtError {
     /// ONNX Model has invalid dimensions
     #[error("Invalid dimensions")]
     InvalidDimensions,
+    /// A shape was supplied that does not describe the buffer supplied with it.
+    ///
+    /// [`Value::from_vec`](crate::Value::from_vec) takes ownership of the
+    /// caller's `Vec` and lends the runtime a pointer *into that allocation*,
+    /// telling it the tensor spans `product(shape)` elements. A shape claiming
+    /// more elements than the buffer holds would therefore be a read off the end
+    /// of the allocation, so the two are compared rather than trusted to agree.
+    ///
+    /// The mismatch is only reachable from `from_vec`, where the shape and the
+    /// data arrive as two independent arguments.
+    /// [`from_array`](crate::Value::from_array) derives both from one
+    /// `ArrayView` and cannot produce a disagreement.
+    #[error("shape {shape:?} describes {expected} elements, but the buffer holds {actual}")]
+    ShapeDataMismatch {
+        /// The shape as it would have been handed to the runtime.
+        shape: Vec<i64>,
+        /// How many elements that shape describes.
+        expected: usize,
+        /// How many elements the supplied buffer actually holds.
+        actual: usize,
+    },
+    /// A mutable view was asked for on a tensor whose buffer the runtime
+    /// allocated.
+    ///
+    /// [`Value::try_view_mut`](crate::Value::try_view_mut) hands out a
+    /// `&mut`-shaped view, so it must know that nothing else can be reading
+    /// those bytes. `&mut self` establishes that for every *Rust* path, because
+    /// [`Value`](crate::Value) is not `Clone` and owns its `OrtValue` alone --
+    /// but it says nothing about whether ONNX Runtime handed two `OrtValue`s the
+    /// same buffer, and nothing in the C API promises it did not. An operator
+    /// registered with an alias (ORT's `Identity` is) can make an output tensor
+    /// *be* its input's buffer, which for a graph output produced from an
+    /// initializer would mean writing into the session's own weights.
+    ///
+    /// So the mutable path is restricted to the case this crate can actually
+    /// prove: a buffer the `Value` itself allocated and lends to the runtime,
+    /// reachable from exactly one `Value` and from no other Rust value. That is
+    /// every tensor built by [`Value::from_vec`](crate::Value::from_vec) or
+    /// [`Value::from_array`](crate::Value::from_array); it is not an inference
+    /// output.
+    ///
+    /// This is conservative, not a claim that a given output *does* alias.
+    /// Reading such a tensor with [`Value::try_view`](crate::Value::try_view) is
+    /// unaffected.
+    #[error(
+        "this tensor's data was allocated by the runtime, so it cannot be borrowed mutably; only a tensor built by Value::from_vec or Value::from_array owns the buffer it lends out"
+    )]
+    RuntimeOwnedBuffer,
     /// The runtime type was undefined
     #[error("Undefined Tensor Element Type")]
     UndefinedTensorElementType,

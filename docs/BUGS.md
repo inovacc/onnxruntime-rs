@@ -1,6 +1,6 @@
 # Bugs
 
-<!-- rev:004 (RFC 3339) 2026-08-06T04:31:55Z -->
+<!-- rev:005 (RFC 3339) 2026-08-06T15:44:42Z -->
 
 Known **defects** — behaviour that is wrong and should be fixed. Constraints
 accepted on purpose, or imposed by the platform, belong in `docs/ISSUES.md`.
@@ -228,3 +228,61 @@ Recorded here rather than fixed silently.
 One line: `PointerShouldBeNull` → `PointerShouldNotBeNull`. After it,
 `PointerShouldBeNull` has no constructor left anywhere in the crate — decide
 then whether the variant stays as public API or goes.
+
+---
+
+## BUG-004 — `sequential_environment_creation` asserts an allocator coincidence and is flaky
+
+**Status:** OPEN
+**Area:** `onnxruntime/src/environment.rs:332-352`
+**Found:** Plan 3 Task T2-03 (`Value::from_vec` / `try_view_mut`), in the first
+`cargo test --workspace -- --ignored` after a `cargo clean` rebuild
+
+### What is wrong
+
+```rust
+let mut prev_env_ptr = G_ENV.env_ptr();
+for i in 0..10 {
+    let env = Environment::builder()...build().unwrap();
+    let next_env_ptr = G_ENV.env_ptr();
+    assert_ne!(next_env_ptr, prev_env_ptr);   // environment.rs:347
+    ...
+}
+```
+
+Each `Environment` is dropped at the end of its iteration, so the next
+`CreateEnv` is free to receive the address the previous one just released. The
+assertion is therefore not a property of the code under test — it is a bet that
+the allocator will *not* reuse a block it has just freed, which is the thing
+allocators are designed to do.
+
+### Evidence
+
+Observed once, failing at `environment.rs:347`
+(`.scripts/01-E_ignored_and_audit.out.txt`). On the same working tree it then
+passed six consecutive runs — three isolated, three through
+`cargo test --workspace -- --ignored` — and it passed twice on `HEAD` with the
+working tree stashed, which is what establishes it is not a regression from
+T2-03 (`.scripts/02-E_baseline_ignored_on_head.out.txt`,
+`.scripts/03-E_recheck_ignored_on_worktree.out.txt`).
+
+### Blast radius
+
+Test-suite reliability only; the test is `#[ignore]`d, so the default
+`cargo test` never runs it. Nothing in the library depends on two `OrtEnv`
+pointers differing. The cost is that the *ignored* suite cannot be trusted as a
+gate signal until this is fixed — a red run here means nothing until someone
+re-runs it.
+
+### Why it was not fixed here
+
+T2-03's scope is `onnxruntime/src/value.rs`; `environment.rs` is outside it and
+the task's guardrails are explicit about not widening. Recorded rather than
+fixed silently.
+
+### Fix
+
+Assert the property the test is actually about — that each iteration produces a
+live, non-null environment carrying the name it was built with — and drop the
+pointer-inequality bet. Holding all ten environments alive at once would also
+make the pointers genuinely distinct, if distinctness is the intended claim.
