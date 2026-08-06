@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:001 (RFC 3339) 2026-08-05T21:19:38Z -->
+<!-- rev:002 (RFC 3339) 2026-08-06T04:31:55Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -128,6 +128,58 @@ Two separate facts about the same crate:
 
 **Fix:** both belong to the Plan 2 rebuild. Fact 2 is a one-line addition and
 should not wait for fact 1 if the crate is touched for any other reason.
+
+---
+
+### BL-013 — `OrtError::NonMatchingDimensions` and `NonMatchingDimensionsError` are now unconstructible
+
+**Status:** OPEN — public surface with no producer
+**Area:** `onnxruntime/src/error.rs`
+**Found:** Plan 2 Task 6 (`Session::run` and the RAII sweep)
+
+`Session::run`'s positional `validate_input_shapes` was the only producer of
+`OrtError::NonMatchingDimensions`, and therefore the only producer of the whole
+`NonMatchingDimensionsError` enum (both its `InputsCount` and `InputsLength`
+variants). Task 6 replaced that check with the by-name `validate_inputs`, which
+reports `UnknownInputName` / `MissingInput` / `DuplicateInput` /
+`InputShapeMismatch` instead — errors that can name *which* input is wrong,
+which the positional versions could not.
+
+The old variant and its enum are still `pub` and still exported. Nothing
+constructs them, and nothing can: the constructor was private.
+
+**Why not deleted in Task 6:** removing a public error variant and a public enum
+is an API decision with a wider blast radius than the task owned, and both types
+are `#[non_exhaustive]`, so a caller matching on them already has a wildcard arm
+and is not broken by their continued presence.
+
+**Fix:** delete `OrtError::NonMatchingDimensions` and the
+`NonMatchingDimensionsError` enum, or give them a producer. Cheapest done
+alongside the Task 7 dependency/lint pass, which already touches this manifest.
+
+---
+
+### BL-014 — `OrtTensor` survives only for string tensors, which `Value` cannot build
+
+**Status:** OPEN — transitional type kept on purpose
+**Area:** `onnxruntime/src/tensor/ort_tensor.rs`, `onnxruntime/src/value.rs`
+**Found:** Plan 2 Task 6
+
+Task 6 deleted `OrtOwnedTensor` (the output half of the old tensor pair) because
+`Session::run` now returns `Value`s. The input half, `OrtTensor`, is no longer
+used by anything in the crate except its own six unit tests, and
+`OrtTensor::from_array` carries an `#[allow(dead_code)]` to say so.
+
+It was kept rather than deleted for one concrete reason: it is the only path in
+the crate that can build a **string** tensor —
+`CreateTensorAsOrtValue` + `FillStringTensor` — and `Value::from_array` rejects
+`ElementType::String` outright, because a Rust `&[String]` is not the
+`std::string[]` the runtime wants. Deleting `OrtTensor` would delete the crate's
+only coverage of that path.
+
+**Fix:** give `Value` a string-tensor constructor (`Value::from_strings`, or a
+`from_array` specialisation), move the two string tests onto it, then delete
+`OrtTensor` and the `#[allow(dead_code)]` with it.
 
 ---
 

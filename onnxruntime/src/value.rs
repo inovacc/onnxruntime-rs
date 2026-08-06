@@ -348,6 +348,35 @@ impl Value {
         })
     }
 
+    /// Takes ownership of an `OrtValue` the runtime allocated for an inference
+    /// output.
+    ///
+    /// `_buffer` is `None`: `Run` allocates the output tensor's storage itself,
+    /// so there is no caller-owned buffer to keep alive -- only the `OrtValue`
+    /// to release.
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be a live `OrtValue` that this process owns and has not
+    /// released. Ownership transfers to the returned `Value`, which releases it
+    /// exactly once in [`Drop`]: the caller must not release it, must not pass
+    /// the same pointer twice, and must not use it afterwards.
+    pub(crate) unsafe fn from_run_output(ptr: NonNull<sys::OrtValue>) -> Self {
+        Value {
+            ptr,
+            _buffer: None,
+            _memory_info: None,
+        }
+    }
+
+    /// The `OrtValue` this `Value` owns, for handing to the C API as an *input*.
+    ///
+    /// Borrowed, never transferred: the returned pointer is only valid while
+    /// `self` is alive, and only [`Drop`] may release it.
+    pub(crate) fn as_ptr(&self) -> *mut sys::OrtValue {
+        self.ptr.as_ptr()
+    }
+
     /// The element type the runtime reports for this tensor.
     ///
     /// Read from the live `OrtValue` on every call rather than remembered from

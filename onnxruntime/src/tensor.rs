@@ -1,37 +1,22 @@
 //! Module containing tensor types.
 //!
-//! Two main types of tensors are available.
+//! **Inference no longer goes through this module.** [`Value`](crate::Value) is
+//! what [`Session::run`](crate::session::Session::run) takes and returns: it owns
+//! the buffer the runtime borrows, and hands out data only through
+//! `try_view::<T>(&self)`, which checks the element type *and* ties the view's
+//! lifetime to the borrow. `OrtOwnedTensor` -- which did neither, and which
+//! `Session::run` used to return -- is gone.
 //!
-//! The first one, [`Tensor`](struct.Tensor.html),
-//! is an _owned_ tensor that is backed by [`ndarray`](https://crates.io/crates/ndarray).
-//! This kind of tensor is used to pass input data for the inference.
+//! What remains:
 //!
-//! The second one, [`OrtOwnedTensor`](struct.OrtOwnedTensor.html), is used
-//! internally to pass to the ONNX Runtime inference execution to place
-//! its output values. It is built using a [`OrtOwnedTensorExtractor`](struct.OrtOwnedTensorExtractor.html)
-//! following the builder pattern.
-//!
-//! Once "extracted" from the runtime environment, this tensor will contain an
-//! [`ndarray::ArrayView`](https://docs.rs/ndarray/latest/ndarray/type.ArrayView.html)
-//! containing _a view_ of the data. When going out of scope, this tensor will free the required
-//! memory on the C side.
-//!
-//! **NOTE**: Tensors are not meant to be built directly. When performing inference,
-//! the [`Session::run()`](../session/struct.Session.html#method.run) method takes
-//! an `ndarray::Array` as input (taking ownership of it) and will convert it internally
-//! to a [`Tensor`](struct.Tensor.html). After inference, a [`OrtOwnedTensor`](struct.OrtOwnedTensor.html)
-//! will be returned by the method; call
-//! [`view()`](ort_owned_tensor::OrtOwnedTensor::view) on it to borrow its
-//! internal [`ndarray::ArrayView`](https://docs.rs/ndarray/latest/ndarray/type.ArrayView.html).
-//!
-//! **NOTE**: both types here are transitional. [`Value`](crate::Value) replaces
-//! them: it owns the buffer the runtime borrows, and hands out data only through
-//! `try_view::<T>(&self)`, which checks the element type as well as tying the
-//! view's lifetime to the borrow.
+//! * [`ndarray_tensor::NdArrayTensor`] -- the `softmax` extension trait, which
+//!   works on any [`ndarray::ArrayBase`](https://docs.rs/ndarray/latest/ndarray/struct.ArrayBase.html)
+//!   and therefore on the `ArrayView` a `Value` hands back.
+//! * [`OrtTensor`] -- transitional. It is the only path in the crate that can
+//!   build a **string** tensor (`CreateTensorAsOrtValue` + `FillStringTensor`),
+//!   which `Value` does not cover yet; it is not otherwise used.
 
 pub mod ndarray_tensor;
-pub mod ort_owned_tensor;
 pub mod ort_tensor;
 
-pub use ort_owned_tensor::OrtOwnedTensor;
 pub use ort_tensor::OrtTensor;

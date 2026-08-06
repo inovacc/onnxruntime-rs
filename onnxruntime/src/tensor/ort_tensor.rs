@@ -38,6 +38,13 @@ where
     T: TypeToTensorElementDataType + Debug + Clone,
     D: ndarray::Dimension,
 {
+    // Not called outside this module's own tests any more: `Session::run` builds
+    // `Value`s now, and `Value::from_array` is the replacement. The one thing
+    // `Value` cannot do yet is build a **string** tensor -- that needs
+    // `CreateTensorAsOrtValue` plus `FillStringTensor`, which is the `String`
+    // arm below -- so this function and its tests stay until `Value` grows that
+    // path, rather than deleting the crate's only coverage of it.
+    #[allow(dead_code)]
     pub(crate) fn from_array<'m>(
         memory_info: &'m MemoryInfo,
         allocator_ptr: *mut sys::OrtAllocator,

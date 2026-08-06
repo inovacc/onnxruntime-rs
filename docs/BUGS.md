@@ -1,6 +1,6 @@
 # Bugs
 
-<!-- rev:003 (RFC 3339) 2026-08-05T20:56:00Z -->
+<!-- rev:004 (RFC 3339) 2026-08-06T04:31:55Z -->
 
 Known **defects** — behaviour that is wrong and should be fixed. Constraints
 accepted on purpose, or imposed by the platform, belong in `docs/ISSUES.md`.
@@ -179,3 +179,52 @@ decision about crate identity — unlike `authors`, which stays open (see above:
 it still names only the original upstream author, a separate question about
 current-maintainer attribution, not about a broken link). `homepage` is
 unaffected and continues to point at the real `inovacc` repository.
+
+---
+
+## BUG-003 — `assert_not_null_pointer` reports the opposite of what happened
+
+**Status:** OPEN
+**Area:** `onnxruntime/src/error.rs` (`assert_not_null_pointer`)
+**Found:** Plan 2 Task 6 (`Session::run` and the RAII sweep), while deleting its
+sibling `assert_null_pointer`
+
+### What is wrong
+
+```rust
+pub(crate) fn assert_not_null_pointer<T>(ptr: *const T, name: &str) -> Result<()> {
+    (!ptr.is_null())
+        .then(|| ())
+        .ok_or_else(|| OrtError::PointerShouldBeNull(name.to_owned()))
+}
+```
+
+The function asserts that a pointer is **not** null, and on failure returns
+`OrtError::PointerShouldBeNull` — "`{0}` pointer should be null". The correct
+variant, `PointerShouldNotBeNull`, exists two lines away in the same enum and is
+what the message should be.
+
+So a session that fails because ONNX Runtime handed back a null `OrtSession`
+reports "Session pointer should be null", which is the reverse of the truth and
+sends a reader looking for a bug in the opposite place.
+
+### Blast radius
+
+Message only. The assertion still fires on exactly the right condition, and the
+call is still an early return with the right control flow. Nothing computes a
+different answer. Nine call sites are affected (`session.rs` ×6, `memory.rs` ×1,
+`tensor/ort_tensor.rs` ×3 — the count is of `assert_not_null_pointer` calls, all
+of which route through this one expression).
+
+### Why it was not fixed in Task 6
+
+Task 6's scope is `Session::run`, `outputs.rs`, and the RAII sweep. This
+expression is reached from `memory.rs` and `tensor/ort_tensor.rs` as well, both
+outside that scope, and the task's guardrails are explicit about not widening.
+Recorded here rather than fixed silently.
+
+### Fix
+
+One line: `PointerShouldBeNull` → `PointerShouldNotBeNull`. After it,
+`PointerShouldBeNull` has no constructor left anywhere in the crate — decide
+then whether the variant stays as public API or goes.

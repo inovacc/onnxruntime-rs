@@ -47,7 +47,7 @@
 //! #     .with_name("test")
 //! #     .with_log_level(LoggingLevel::Verbose)
 //! #     .build()?;
-//! let mut session = environment
+//! let session = environment
 //!     .new_session_builder()?
 //!     .with_optimization_level(GraphOptimizationLevel::Basic)?
 //!     .with_number_threads(1)?
@@ -86,31 +86,39 @@ to download.
 "##
 )]
 //!
-//! Inference will be run on data passed as an [`ndarray::Array`](https://docs.rs/ndarray/latest/ndarray/type.Array.html).
+//! Inference takes a [`Value`] per named input and returns an [`Outputs`], the
+//! model's own outputs keyed by the model's own names.
 //!
 //! ```no_run
 //! # use std::error::Error;
-//! # use onnxruntime::{environment::Environment, LoggingLevel, GraphOptimizationLevel, tensor::OrtOwnedTensor};
+//! # use onnxruntime::{environment::Environment, LoggingLevel, GraphOptimizationLevel, Value};
 //! # fn main() -> Result<(), Box<dyn Error>> {
 //! # let environment = Environment::builder()
 //! #     .with_name("test")
 //! #     .with_log_level(LoggingLevel::Verbose)
 //! #     .build()?;
-//! # let mut session = environment
+//! # let session = environment
 //! #     .new_session_builder()?
 //! #     .with_optimization_level(GraphOptimizationLevel::Basic)?
 //! #     .with_number_threads(1)?
 //! #     .with_model_from_file("squeezenet.onnx")?;
 //! let array = ndarray::Array::linspace(0.0_f32, 1.0, 100);
-//! // Multiple inputs and outputs are possible
-//! let input_tensor = vec![array];
-//! let outputs: Vec<OrtOwnedTensor<f32,_>> = session.run(input_tensor)?;
+//! let input = Value::from_array(array.view().into_dyn())?;
+//!
+//! // One `(name, value)` pair per model input. Each `Value` carries its own
+//! // element type, so `i64` token ids and `f32` images can be fed to the same
+//! // model -- which the previous single-`T` signature could not express.
+//! let outputs = session.run([(session.inputs[0].name.as_str(), &input)])?;
+//!
+//! let scores = outputs.get(&session.outputs[0].name)?.try_view::<f32>()?;
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! The outputs are of type [`OrtOwnedTensor`](tensor/ort_owned_tensor/struct.OrtOwnedTensor.html)s inside a vector,
-//! with the same length as the inputs.
+//! Data comes out of a [`Value`] only through
+//! [`try_view::<T>()`](value::Value::try_view), which checks `T` against the
+//! element type the runtime reports and ties the returned view's lifetime to the
+//! `Value` it came from.
 //!
 //! See the [`sample.rs`](https://github.com/nbigaouette/onnxruntime-rs/blob/master/onnxruntime/examples/sample.rs)
 //! example for more details.
@@ -141,12 +149,14 @@ pub mod download;
 pub mod environment;
 pub mod error;
 mod memory;
+pub mod outputs;
 pub mod session;
 pub mod tensor;
 pub mod value;
 
 // Re-export
 pub use error::{OrtApiError, OrtError, Result};
+pub use outputs::Outputs;
 pub use value::Value;
 
 // Re-export ndarray as it's part of the public API anyway

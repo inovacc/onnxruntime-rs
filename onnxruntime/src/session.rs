@@ -1,6 +1,11 @@
 //! Module containing session types
 
-use std::{ffi::CString, fmt::Debug, path::Path};
+use std::{
+    ffi::{c_void, CString},
+    os::raw::c_char,
+    path::Path,
+    ptr::NonNull,
+};
 
 #[cfg(not(target_family = "windows"))]
 use std::os::unix::ffi::OsStrExt;
@@ -10,7 +15,6 @@ use std::os::windows::ffi::OsStrExt;
 #[cfg(feature = "model-fetching")]
 use std::env;
 
-use ndarray::Array;
 use tracing::{debug, error};
 
 use onnxruntime_sys as sys;
@@ -18,16 +22,9 @@ use onnxruntime_sys as sys;
 use crate::{
     api, char_p_to_string,
     environment::Environment,
-    error::{
-        assert_not_null_pointer, assert_null_pointer, status_to_result, NonMatchingDimensionsError,
-        OrtApiError, OrtError, Result,
-    },
-    memory::MemoryInfo,
-    tensor::{
-        ort_owned_tensor::{OrtOwnedTensor, OrtOwnedTensorExtractor},
-        OrtTensor,
-    },
-    AllocatorType, ElementType, GraphOptimizationLevel, MemType, TypeToTensorElementDataType,
+    error::{assert_not_null_pointer, status_to_result, OrtApiError, OrtError, Result},
+    outputs::Outputs,
+    AllocatorType, ElementType, GraphOptimizationLevel, MemType, Value,
 };
 
 #[cfg(feature = "model-fetching")]
@@ -54,7 +51,7 @@ use crate::{download::AvailableOnnxModel, error::OrtDownloadError};
 ///     .with_name("test")
 ///     .with_log_level(LoggingLevel::Verbose)
 ///     .build()?;
-/// let mut session = environment
+/// let session = environment
 ///     .new_session_builder()?
 ///     .with_optimization_level(GraphOptimizationLevel::Basic)?
 ///     .with_number_threads(1)?
@@ -98,11 +95,9 @@ impl<'a> SessionBuilder<'a> {
         let status = unsafe { api()?.CreateSessionOptions.unwrap()(&mut session_options_ptr) };
 
         // SAFETY: `status` is the value `CreateSessionOptions` just returned, so it
-        // is null or an `OrtStatus` this process owns and has not released. It is
-        // never dereferenced afterwards -- the `assert_null_pointer` below only
-        // compares the pointer value.
+        // is null or an `OrtStatus` this process owns and has not released, and it
+        // is not used again after ownership transfers here.
         unsafe { status_to_result(status) }.map_err(OrtError::SessionOptions)?;
-        assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(session_options_ptr, "SessionOptions")?;
 
         Ok(SessionBuilder {
@@ -122,11 +117,9 @@ impl<'a> SessionBuilder<'a> {
         let status =
             unsafe { api()?.SetIntraOpNumThreads.unwrap()(self.session_options_ptr, num_threads) };
         // SAFETY: `status` is the value `SetIntraOpNumThreads` just returned, so it
-        // is null or an `OrtStatus` this process owns and has not released. It is
-        // never dereferenced afterwards -- the `assert_null_pointer` below only
-        // compares the pointer value.
+        // is null or an `OrtStatus` this process owns and has not released, and it
+        // is not used again after ownership transfers here.
         unsafe { status_to_result(status) }.map_err(OrtError::SessionOptions)?;
-        assert_null_pointer(status, "SessionStatus")?;
         Ok(self)
     }
 
@@ -222,24 +215,18 @@ impl<'a> SessionBuilder<'a> {
             )
         };
         // SAFETY: `status` is the value `CreateSession` just returned, so it is null
-        // or an `OrtStatus` this process owns and has not released. It is never
-        // dereferenced afterwards -- the `assert_null_pointer` below only compares
-        // the pointer value.
+        // or an `OrtStatus` this process owns and has not released, and it is not
+        // used again after ownership transfers here.
         unsafe { status_to_result(status) }.map_err(OrtError::Session)?;
-        assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(session_ptr, "Session")?;
 
         let mut allocator_ptr: *mut sys::OrtAllocator = std::ptr::null_mut();
         let status = unsafe { api.GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
         // SAFETY: `status` is the value `GetAllocatorWithDefaultOptions` just
         // returned, so it is null or an `OrtStatus` this process owns and has not
-        // released. It is never dereferenced afterwards -- the
-        // `assert_null_pointer` below only compares the pointer value.
+        // released, and it is not used again after ownership transfers here.
         unsafe { status_to_result(status) }.map_err(OrtError::Allocator)?;
-        assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(allocator_ptr, "Allocator")?;
-
-        let memory_info = MemoryInfo::new(AllocatorType::Arena, MemType::Default)?;
 
         // Extract input and output properties
         let num_input_nodes = dangerous::extract_inputs_count(session_ptr)?;
@@ -255,7 +242,6 @@ impl<'a> SessionBuilder<'a> {
             env: self.env,
             session_ptr,
             allocator_ptr,
-            memory_info,
             inputs,
             outputs,
         })
@@ -287,24 +273,18 @@ impl<'a> SessionBuilder<'a> {
             )
         };
         // SAFETY: `status` is the value `CreateSessionFromArray` just returned, so
-        // it is null or an `OrtStatus` this process owns and has not released. It is
-        // never dereferenced afterwards -- the `assert_null_pointer` below only
-        // compares the pointer value.
+        // it is null or an `OrtStatus` this process owns and has not released, and
+        // it is not used again after ownership transfers here.
         unsafe { status_to_result(status) }.map_err(OrtError::Session)?;
-        assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(session_ptr, "Session")?;
 
         let mut allocator_ptr: *mut sys::OrtAllocator = std::ptr::null_mut();
         let status = unsafe { api.GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
         // SAFETY: `status` is the value `GetAllocatorWithDefaultOptions` just
         // returned, so it is null or an `OrtStatus` this process owns and has not
-        // released. It is never dereferenced afterwards -- the
-        // `assert_null_pointer` below only compares the pointer value.
+        // released, and it is not used again after ownership transfers here.
         unsafe { status_to_result(status) }.map_err(OrtError::Allocator)?;
-        assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(allocator_ptr, "Allocator")?;
-
-        let memory_info = MemoryInfo::new(AllocatorType::Arena, MemType::Default)?;
 
         // Extract input and output properties
         let num_input_nodes = dangerous::extract_inputs_count(session_ptr)?;
@@ -320,7 +300,6 @@ impl<'a> SessionBuilder<'a> {
             env: self.env,
             session_ptr,
             allocator_ptr,
-            memory_info,
             inputs,
             outputs,
         })
@@ -328,17 +307,59 @@ impl<'a> SessionBuilder<'a> {
 }
 
 /// Type storing the session information, built from an [`Environment`](environment/struct.Environment.html)
+///
+/// # Thread safety
+///
+/// `Session` is [`Send`] and deliberately **not** [`Sync`]. See the
+/// [`unsafe impl Send`](#impl-Send-for-Session<'a>) below for the reasoning; the
+/// short version is that moving a session between threads hands one thread
+/// exclusive access at a time, while `Sync` would assert that two threads may be
+/// inside `Run` on the same session simultaneously -- and nothing in the ONNX
+/// Runtime C headers says so.
 #[derive(Debug)]
 pub struct Session<'a> {
     env: &'a Environment,
     session_ptr: *mut sys::OrtSession,
     allocator_ptr: *mut sys::OrtAllocator,
-    memory_info: MemoryInfo,
+    // A `MemoryInfo` used to live here, built at session creation and handed to
+    // `OrtTensor::from_array` for every input of every `run`. `Value` builds its
+    // own (it has to: the memory description has to outlive the tensor that was
+    // created from it, and the tensor now outlives the call), so the session's
+    // copy became an `OrtMemoryInfo` created and released for nothing.
     /// Information about the ONNX's inputs as stored in loaded file
     pub inputs: Vec<Input>,
     /// Information about the ONNX's outputs as stored in loaded file
     pub outputs: Vec<Output>,
 }
+
+// SAFETY: this is an assertion that a `Session` may be *moved* to another
+// thread, i.e. that one thread at a time may own it. Each field:
+//
+//  * `env: &Environment` -- `Environment` is `Arc<Mutex<..>>` over a `String` and
+//    an `AtomicPtr`, so it is already `Send + Sync`; a shared reference to it is
+//    therefore `Send` on its own merits and is not what blocks the auto trait.
+//  * `session_ptr`, `allocator_ptr`, `memory_info.ptr` -- raw pointers, which is
+//    what makes the auto trait unavailable. They are opaque ORT handles. The
+//    allocator is the process-wide default one (`GetAllocatorWithDefaultOptions`,
+//    which is documented as returning the same instance to every caller and must
+//    not be freed), and `OrtMemoryInfo` is an immutable description that
+//    `CreateTensorWithDataAsOrtValue` copies out of. None of the three is
+//    documented as bound to the thread that produced it, and ORT's own usage
+//    model is to build a session once and reuse it -- with the runtime, not the
+//    caller, deciding which of its threads execute the graph
+//    ("Multiple threads might be used to run the model based on the options in
+//    the ::OrtSession" -- onnxruntime_c_api.h:1408).
+//  * `inputs`, `outputs` -- plain `Vec<String>`-shaped data.
+//
+// `Sync` is NOT implemented, and that omission is the load-bearing half. `Sync`
+// would mean two threads may call `run(&self)` at the same time. The C API does
+// not state that, anywhere: the sentence above is about ORT's *own* intra-op
+// thread pool, not about two callers, and no other line in the header addresses
+// concurrent `Run` on one `OrtSession`. An unproven `Sync` is not a small risk --
+// it is a claim safe code would then be entitled to rely on. Adding `Sync` later
+// is a backwards-compatible change; removing it is not, so it stays off until
+// something in the headers justifies it.
+unsafe impl<'a> Send for Session<'a> {}
 
 /// Information about an ONNX's input as stored in loaded file
 #[derive(Debug)]
@@ -412,218 +433,280 @@ impl<'a> Drop for Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    /// Run the input data through the ONNX graph, performing inference.
+    /// Runs the model, feeding each named input its [`Value`].
     ///
-    /// Note that ONNX models can have multiple inputs; a `Vec<_>` is thus
-    /// used for the input data here.
-    pub fn run<'s, 't, 'm, TIn, TOut, D>(
-        &'s mut self,
-        input_arrays: Vec<Array<TIn, D>>,
-    ) -> Result<Vec<OrtOwnedTensor<'t, 'm, TOut, ndarray::IxDyn>>>
-    where
-        TIn: TypeToTensorElementDataType + Debug + Clone,
-        TOut: TypeToTensorElementDataType + Debug + Clone,
-        D: ndarray::Dimension,
-        'm: 't, // 'm outlives 't (memory info outlives tensor)
-        's: 'm, // 's outlives 'm (session outlives memory info)
-    {
-        // Resolved up front, before any raw resource is created below: an `Err`
-        // here must not become a new early return sitting between the
-        // `into_raw()` at the top of this function and the reclaim at the
-        // bottom.
+    /// # `&self`, not `&mut self`
+    ///
+    /// `Run` does not mutate the session from Rust's point of view: it reads a
+    /// graph that was fixed at load time and writes only into the output array
+    /// this call owns. The previous `&mut self` was not describing that -- it was
+    /// forbidding things, including sharing one session behind an `Arc` or even
+    /// holding a `&Session` while running.
+    ///
+    /// # Heterogeneous by construction
+    ///
+    /// The previous signature was `run<TIn, TOut>(Vec<Array<TIn, D>>) ->
+    /// Vec<OrtOwnedTensor<TOut, _>>`: one element type for **every** input and
+    /// one for every output. A text encoder -- `i64` token ids in, `f32`
+    /// embeddings out -- was not merely awkward to express, it was
+    /// *inexpressible*. Each [`Value`] carries its own element type, so a model
+    /// mixing `i64` ids, `u8` masks and `f32` images is just three values.
+    ///
+    /// # Names
+    ///
+    /// Input names are matched against the ones the model declares, so a typo is
+    /// [`OrtError::UnknownInputName`] with the real names attached rather than a
+    /// runtime complaint about a missing feed. Output names are **not** taken
+    /// from the caller at all: they come from the session, which is the only
+    /// authority on what the graph produces.
+    ///
+    /// # Errors
+    ///
+    /// * [`OrtError::UnknownInputName`] -- a supplied name is not an input of
+    ///   this model.
+    /// * [`OrtError::DuplicateInput`] -- one input was supplied twice.
+    /// * [`OrtError::MissingInput`] -- a declared input was not supplied. The C
+    ///   API requires one value per declared input
+    ///   (`onnxruntime_c_api.h:1676`).
+    /// * [`OrtError::InputShapeMismatch`] -- a value's shape disagrees with a
+    ///   concrete (non-symbolic) dimension the model declares.
+    /// * [`OrtError::Run`] -- the runtime rejected or failed the inference.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use std::error::Error;
+    /// # use onnxruntime::{environment::Environment, ndarray::Array, Value};
+    /// # fn main() -> Result<(), Box<dyn Error>> {
+    /// # let environment = Environment::builder().with_name("example").build()?;
+    /// # let session = environment.new_session_builder()?.with_model_from_file("model.onnx")?;
+    /// let array = Array::linspace(0.0_f32, 1.0, 100);
+    /// let input = Value::from_array(array.view().into_dyn())?;
+    ///
+    /// let outputs = session.run([(session.inputs[0].name.as_str(), &input)])?;
+    /// let first = outputs[0].try_view::<f32>()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn run<'i>(
+        &'i self,
+        inputs: impl IntoIterator<Item = (&'i str, &'i Value)>,
+    ) -> Result<Outputs> {
+        // Resolved before anything else in this frame, so that a load failure
+        // cannot become an early return sitting in the middle of the C calls
+        // below.
         let api = api()?;
 
-        self.validate_input_shapes(&input_arrays)?;
+        let supplied: Vec<(&str, &Value)> = inputs.into_iter().collect();
+        self.validate_inputs(&supplied)?;
 
-        // Build arguments to Run()
-
-        let input_names_ptr: Vec<*const i8> = self
-            .inputs
+        // OWNED, not `into_raw`d. `CString::as_ptr` borrows, so the pointers
+        // handed to `Run` stay valid exactly as long as this `Vec` -- and this
+        // `Vec` is reclaimed on EVERY path out of this function, the `?` on the
+        // failed inference below included. The previous implementation called
+        // `into_raw()` here and reclaimed the pointers with `CString::from_raw`
+        // only after a successful `Run`, so every failed inference leaked one
+        // allocation per input name.
+        let input_names: Vec<CString> = supplied
             .iter()
-            .map(|input| input.name.clone())
-            .map(|n| CString::new(n).unwrap())
-            .map(|n| n.into_raw() as *const i8)
+            .map(|(name, _)| CString::new(*name).map_err(OrtError::from))
+            .collect::<Result<Vec<CString>>>()?;
+        let input_name_ptrs: Vec<*const c_char> = input_names.iter().map(|n| n.as_ptr()).collect();
+        let input_values: Vec<*const sys::OrtValue> = supplied
+            .iter()
+            .map(|(_, value)| value.as_ptr() as *const sys::OrtValue)
             .collect();
 
-        let output_names_cstring: Vec<CString> = self
+        // The model's own output names, in the model's own order.
+        let output_names: Vec<CString> = self
             .outputs
             .iter()
-            .map(|output| output.name.clone())
-            .map(|n| CString::new(n).unwrap())
-            .collect();
-        let output_names_ptr: Vec<*const i8> = output_names_cstring
-            .iter()
-            .map(|n| n.as_ptr() as *const i8)
-            .collect();
+            .map(|output| CString::new(output.name.as_str()).map_err(OrtError::from))
+            .collect::<Result<Vec<CString>>>()?;
+        let output_name_ptrs: Vec<*const c_char> =
+            output_names.iter().map(|n| n.as_ptr()).collect();
 
-        let mut output_tensor_extractors_ptrs: Vec<*mut sys::OrtValue> =
-            vec![std::ptr::null_mut(); self.outputs.len()];
-
-        // The C API expects pointers for the arrays (pointers to C-arrays)
-        let input_ort_tensors: Vec<OrtTensor<TIn, D>> = input_arrays
-            .into_iter()
-            .map(|input_array| {
-                OrtTensor::from_array(&self.memory_info, self.allocator_ptr, input_array)
-            })
-            .collect::<Result<Vec<OrtTensor<TIn, D>>>>()?;
-        let input_ort_values: Vec<*const sys::OrtValue> = input_ort_tensors
-            .iter()
-            .map(|input_array_ort| input_array_ort.c_ptr as *const sys::OrtValue)
-            .collect();
+        let mut slots = OutputSlots::new(self.outputs.len());
 
         let run_options_ptr: *const sys::OrtRunOptions = std::ptr::null();
 
+        // SAFETY: `self.session_ptr` is the live `OrtSession` this `Session`
+        // owns; only `Drop` releases it and `self` is borrowed for this call.
+        // `run_options_ptr` is null, which the C API documents as "will use a
+        // default ::OrtRunOptions" (onnxruntime_c_api.h:1412). The two name
+        // arrays and the value array are alive for the whole call -- they are
+        // locals of this frame that no `?` between here and the return can drop
+        // early -- and each `len` is exactly the array it describes.
+        // `slots.as_mut_ptr()` points at `self.outputs.len()` writable slots,
+        // matching `output_name_ptrs.len()`, and starts as all-null, which the C
+        // API documents as the "allocate them for me" form
+        // (onnxruntime_c_api.h:1418-1420).
         let status = unsafe {
             api.Run.unwrap()(
                 self.session_ptr,
                 run_options_ptr,
-                input_names_ptr.as_ptr(),
-                input_ort_values.as_ptr(),
-                input_ort_values.len(),
-                output_names_ptr.as_ptr(),
-                output_names_ptr.len(),
-                output_tensor_extractors_ptrs.as_mut_ptr(),
+                input_name_ptrs.as_ptr(),
+                input_values.as_ptr(),
+                input_values.len(),
+                output_name_ptrs.as_ptr(),
+                output_name_ptrs.len(),
+                slots.as_mut_ptr(),
             )
         };
         // SAFETY: `status` is the value `Run` just returned, so it is null or an
         // `OrtStatus` this process owns and has not released, and it is not used
         // again after ownership transfers here.
+        //
+        // The `?` here is the failed-inference path. `slots` releases whatever
+        // the runtime managed to write before failing, and `input_names` /
+        // `output_names` are reclaimed by their own `Drop`.
         unsafe { status_to_result(status) }.map_err(OrtError::Run)?;
 
-        let memory_info_ref = &self.memory_info;
-        let outputs: Result<Vec<OrtOwnedTensor<TOut, ndarray::Dim<ndarray::IxDynImpl>>>> =
-            output_tensor_extractors_ptrs
-                .into_iter()
-                .map(|ptr| {
-                    let mut tensor_info_ptr: *mut sys::OrtTensorTypeAndShapeInfo =
-                        std::ptr::null_mut();
-                    let status = unsafe {
-                        api.GetTensorTypeAndShape.unwrap()(ptr, &mut tensor_info_ptr as _)
-                    };
-                    // SAFETY: `status` is the value `GetTensorTypeAndShape` just
-                    // returned, so it is null or an `OrtStatus` this process owns
-                    // and has not released, and it is not used again after
-                    // ownership transfers here.
-                    unsafe { status_to_result(status) }.map_err(OrtError::GetTensorTypeAndShape)?;
-                    let dims = unsafe { get_tensor_dimensions(tensor_info_ptr) };
-                    unsafe { api.ReleaseTensorTypeAndShapeInfo.unwrap()(tensor_info_ptr) };
-                    let dims: Vec<_> = dims?.iter().map(|&n| n as usize).collect();
+        let mut values: Vec<Value> = Vec::with_capacity(self.outputs.len());
+        for i in 0..self.outputs.len() {
+            // Taking the slot leaves null behind, so ownership is in exactly one
+            // place at every instant: either the slot (released by
+            // `OutputSlots::drop`) or the `Value` (released by `Value::drop`).
+            let ptr = NonNull::new(slots.take(i)).ok_or_else(|| {
+                OrtError::PointerShouldNotBeNull(format!("Run output {}", self.outputs[i].name))
+            })?;
+            // SAFETY: `ptr` is a non-null `OrtValue` that `Run` reported success
+            // for and allocated into slot `i`. `slots.take` removed it from the
+            // slot, so nothing else releases it; ownership moves into the
+            // `Value`, whose `Drop` releases it exactly once. If the `?` above
+            // fires on a later slot, the `Value`s already built here are dropped
+            // with `values`, and the slots not yet taken are dropped with
+            // `slots`.
+            values.push(unsafe { Value::from_run_output(ptr) });
+        }
 
-                    let mut output_tensor_extractor =
-                        OrtOwnedTensorExtractor::new(memory_info_ref, ndarray::IxDyn(&dims));
-                    output_tensor_extractor.tensor_ptr = ptr;
-                    output_tensor_extractor.extract::<TOut>()
-                })
-                .collect();
-
-        // Reconvert to CString so drop impl is called and memory is freed
-        let cstrings: Result<Vec<CString>> = input_names_ptr
-            .into_iter()
-            .map(|p| {
-                assert_not_null_pointer(p, "i8 for CString")?;
-                unsafe { Ok(CString::from_raw(p as *mut i8)) }
-            })
-            .collect();
-        cstrings?;
-
-        outputs
+        Ok(Outputs::new(
+            self.outputs.iter().map(|o| o.name.clone()).collect(),
+            values,
+        ))
     }
 
-    // pub fn tensor_from_array<'a, 'b, T, D>(&'a self, array: Array<T, D>) -> Tensor<'b, T, D>
-    // where
-    //     'a: 'b, // 'a outlives 'b
-    // {
-    //     Tensor::from_array(self, array)
-    // }
+    /// Checks the supplied inputs against the model's declared inputs.
+    ///
+    /// This is the by-name successor to the old positional `validate_input_shapes`,
+    /// and it keeps all three of that function's checks -- every declared input
+    /// is fed, ranks agree, and concrete dimensions agree -- while gaining the
+    /// one the positional version could not make: that a value is fed to the
+    /// input the caller *meant*, not to whichever one happened to sit at the
+    /// same index.
+    ///
+    /// A `None` dimension is symbolic ("dynamic") and matches any extent; only
+    /// the model can decide whether a particular extent works, and it does,
+    /// inside `Run`.
+    fn validate_inputs(&self, supplied: &[(&str, &Value)]) -> Result<()> {
+        let mut fed = vec![false; self.inputs.len()];
 
-    fn validate_input_shapes<TIn, D>(&mut self, input_arrays: &[Array<TIn, D>]) -> Result<()>
-    where
-        TIn: TypeToTensorElementDataType + Debug + Clone,
-        D: ndarray::Dimension,
-    {
-        // ******************************************************************
-        // FIXME: Properly handle errors here
-        // Make sure all dimensions match (except dynamic ones)
+        for (name, value) in supplied {
+            let index = self
+                .inputs
+                .iter()
+                .position(|input| input.name == *name)
+                .ok_or_else(|| OrtError::UnknownInputName {
+                    name: (*name).to_owned(),
+                    available: self.inputs.iter().map(|i| i.name.clone()).collect(),
+                })?;
 
-        // Verify length of inputs
-        if input_arrays.len() != self.inputs.len() {
-            error!(
-                "Non-matching number of inputs: {} (inference) vs {} (model)",
-                input_arrays.len(),
-                self.inputs.len()
-            );
-            return Err(OrtError::NonMatchingDimensions(
-                NonMatchingDimensionsError::InputsCount {
-                    inference_input_count: 0,
-                    model_input_count: 0,
-                    inference_input: input_arrays
-                        .iter()
-                        .map(|input_array| input_array.shape().to_vec())
-                        .collect(),
-                    model_input: self
-                        .inputs
-                        .iter()
-                        .map(|input| input.dimensions.clone())
-                        .collect(),
-                },
-            ));
+            if fed[index] {
+                return Err(OrtError::DuplicateInput {
+                    name: (*name).to_owned(),
+                });
+            }
+            fed[index] = true;
+
+            let declared = &self.inputs[index].dimensions;
+            let actual = value.shape()?;
+            let compatible = actual.len() == declared.len()
+                && actual
+                    .iter()
+                    .zip(declared.iter())
+                    .all(|(actual, declared)| match declared {
+                        None => true,
+                        Some(expected) => *actual >= 0 && *actual as u64 == u64::from(*expected),
+                    });
+            if !compatible {
+                error!(
+                    "Input {:?}: shape {:?} does not match the model's {:?}",
+                    name, actual, declared
+                );
+                return Err(OrtError::InputShapeMismatch {
+                    name: (*name).to_owned(),
+                    actual,
+                    expected: declared.clone(),
+                });
+            }
         }
 
-        // Verify length of each individual inputs
-        let inputs_different_length = input_arrays
-            .iter()
-            .zip(self.inputs.iter())
-            .any(|(l, r)| l.shape().len() != r.dimensions.len());
-        if inputs_different_length {
-            error!(
-                "Different input lengths: {:?} vs {:?}",
-                self.inputs, input_arrays
-            );
-            return Err(OrtError::NonMatchingDimensions(
-                NonMatchingDimensionsError::InputsLength {
-                    inference_input: input_arrays
-                        .iter()
-                        .map(|input_array| input_array.shape().to_vec())
-                        .collect(),
-                    model_input: self
-                        .inputs
-                        .iter()
-                        .map(|input| input.dimensions.clone())
-                        .collect(),
-                },
-            ));
+        match fed.iter().position(|f| !f) {
+            Some(missing) => Err(OrtError::MissingInput {
+                name: self.inputs[missing].name.clone(),
+            }),
+            None => Ok(()),
         }
+    }
+}
 
-        // Verify shape of each individual inputs
-        let inputs_different_shape = input_arrays.iter().zip(self.inputs.iter()).any(|(l, r)| {
-            let l_shape = l.shape();
-            let r_shape = r.dimensions.as_slice();
-            l_shape.iter().zip(r_shape.iter()).any(|(l2, r2)| match r2 {
-                Some(r3) => *r3 as usize != *l2,
-                None => false, // None means dynamic size; in that case shape always match
-            })
-        });
-        if inputs_different_shape {
-            error!(
-                "Different input lengths: {:?} vs {:?}",
-                self.inputs, input_arrays
-            );
-            return Err(OrtError::NonMatchingDimensions(
-                NonMatchingDimensionsError::InputsLength {
-                    inference_input: input_arrays
-                        .iter()
-                        .map(|input_array| input_array.shape().to_vec())
-                        .collect(),
-                    model_input: self
-                        .inputs
-                        .iter()
-                        .map(|input| input.dimensions.clone())
-                        .collect(),
-                },
-            ));
+/// The `OrtValue` slots `Run` writes its outputs into.
+///
+/// `Run` takes "an array of nullptr values, in this case ::OrtValue objects will
+/// be allocated and pointers to them will be set into the `outputs` array"
+/// (`onnxruntime_c_api.h:1418-1420`). Nothing in the C API says a *failing* `Run`
+/// leaves that array untouched, and the parameter is annotated
+/// `_Inout_updates_all_` (`:1428`) -- so whatever the runtime wrote has to be
+/// released even when the call reports failure.
+///
+/// [`Drop`] releases every slot still holding a pointer, which covers the `?` on
+/// `Run`'s own status, the `?` on a null slot, and unwinding. A slot handed to a
+/// [`Value`] is nulled first, so exactly one owner exists at every instant.
+struct OutputSlots(Vec<*mut sys::OrtValue>);
+
+impl OutputSlots {
+    fn new(count: usize) -> Self {
+        OutputSlots(vec![std::ptr::null_mut(); count])
+    }
+
+    fn as_mut_ptr(&mut self) -> *mut *mut sys::OrtValue {
+        self.0.as_mut_ptr()
+    }
+
+    /// Removes slot `index`, leaving null behind so [`Drop`] will not release it
+    /// a second time.
+    fn take(&mut self, index: usize) -> *mut sys::OrtValue {
+        std::mem::replace(&mut self.0[index], std::ptr::null_mut())
+    }
+}
+
+impl Drop for OutputSlots {
+    fn drop(&mut self) {
+        // `drop` cannot return an error. Reaching here means a `Session` exists,
+        // so the library already loaded; if the vtable is somehow unreachable
+        // there is nothing to release through, and reporting beats panicking in
+        // a destructor.
+        match api() {
+            Ok(api) => {
+                if let Some(release) = api.ReleaseValue {
+                    for slot in self.0.iter_mut() {
+                        if !slot.is_null() {
+                            // SAFETY: a non-null slot holds an `OrtValue` that
+                            // `Run` allocated and nothing else owns -- a slot
+                            // taken by `take` was nulled, and this loop nulls
+                            // each slot as it releases it, so no pointer is
+                            // released twice.
+                            unsafe { release(*slot) };
+                            *slot = std::ptr::null_mut();
+                        }
+                    }
+                }
+            }
+            Err(e) => error!(
+                "Cannot reach the ONNX Runtime API to release the run outputs: {}",
+                e
+            ),
         }
-
-        Ok(())
     }
 }
 
@@ -660,6 +743,131 @@ unsafe fn get_tensor_dimensions(
 mod dangerous {
     use super::*;
 
+    /// A NUL-terminated string produced by an ONNX Runtime allocator.
+    ///
+    /// `SessionGetInputName`'s out-parameter is documented as
+    ///
+    /// > Set to a null terminated UTF-8 encoded string allocated using
+    /// > `allocator`. **Must be freed using `allocator`.**
+    /// >
+    /// > -- `onnxruntime_c_api.h:1746` (`SessionGetOutputName` repeats it at
+    /// > `:1758`)
+    ///
+    /// The crate had **zero** `AllocatorFree` call sites. Every input and output
+    /// name of every session it opened was copied into a Rust `String` and the
+    /// allocator's buffer then dropped on the floor -- once per input and once
+    /// per output, on every successful session creation.
+    ///
+    /// This guard owns the buffer from the instant the C call returns, so the
+    /// `?` on the string conversion frees it too.
+    struct AllocatedName {
+        ptr: NonNull<c_char>,
+        /// The allocator that produced `ptr`. The same one must free it -- the
+        /// contract names `allocator`, not "an allocator".
+        allocator: *mut sys::OrtAllocator,
+    }
+
+    impl AllocatedName {
+        /// Takes ownership of a name an ORT allocator produced.
+        ///
+        /// `None` for a null pointer, which is a contract violation by the
+        /// runtime rather than something to free.
+        ///
+        /// # Safety
+        ///
+        /// `ptr` must be null, or a NUL-terminated string that `allocator` just
+        /// produced and that nothing has freed. Ownership transfers to the
+        /// returned guard: the caller must not free `ptr`, must not pass it here
+        /// twice, and must not use it after the guard drops.
+        unsafe fn from_raw(ptr: *mut c_char, allocator: *mut sys::OrtAllocator) -> Option<Self> {
+            NonNull::new(ptr).map(|ptr| AllocatedName { ptr, allocator })
+        }
+
+        /// Copies the name into an owned Rust `String`.
+        ///
+        /// The copy is the point: the allocator's buffer is freed when this
+        /// guard drops, so nothing may keep pointing at it.
+        fn to_rust_string(&self) -> Result<String> {
+            char_p_to_string(self.ptr.as_ptr() as *const i8)
+        }
+    }
+
+    impl Drop for AllocatedName {
+        fn drop(&mut self) {
+            // `drop` cannot return an error. A name can only exist if a session
+            // does, so the library already loaded; if the vtable is somehow
+            // unreachable there is nothing to free through, and reporting beats
+            // panicking in a destructor.
+            match api() {
+                Ok(api) => {
+                    if let Some(free) = api.AllocatorFree {
+                        // SAFETY: `self.ptr` is the buffer `self.allocator`
+                        // produced, as `from_raw`'s contract promised. This type
+                        // is not `Clone`, nothing else frees it, and `drop` runs
+                        // exactly once -- so this frees it exactly once, and
+                        // nothing reads it afterwards (`to_rust_string` copies).
+                        let status =
+                            unsafe { free(self.allocator, self.ptr.as_ptr() as *mut c_void) };
+                        // SAFETY: `status` is the value `AllocatorFree` just
+                        // returned, so it is null or an `OrtStatus` this process
+                        // owns and has not released, and it is not used again
+                        // after ownership transfers here.
+                        if let Err(e) = unsafe { status_to_result(status) } {
+                            error!("Failed to free an allocator-allocated name: {}", e);
+                        }
+                    }
+                }
+                Err(e) => error!(
+                    "Cannot reach the ONNX Runtime API to free an allocated name: {}",
+                    e
+                ),
+            }
+        }
+    }
+
+    /// An owned, non-null `OrtTypeInfo`.
+    ///
+    /// `SessionGetInputTypeInfo`'s out-parameter "Must be freed with
+    /// OrtApi::ReleaseTypeInfo" (`onnxruntime_c_api.h:1715`). Reading the element
+    /// type and the dimensions out of it takes several more fallible calls, and
+    /// the release used to sit *after* all of them -- so seven `?` in
+    /// [`extract_io`] each skipped it. [`Drop`] releases it on all of those
+    /// paths, unwinding included.
+    struct TypeInfo(NonNull<sys::OrtTypeInfo>);
+
+    impl TypeInfo {
+        /// # Safety
+        ///
+        /// `ptr` must be null, or an `OrtTypeInfo` this process owns and has not
+        /// released. Ownership transfers to the returned guard.
+        unsafe fn from_raw(ptr: *mut sys::OrtTypeInfo) -> Option<Self> {
+            NonNull::new(ptr).map(TypeInfo)
+        }
+
+        fn as_ptr(&self) -> *mut sys::OrtTypeInfo {
+            self.0.as_ptr()
+        }
+    }
+
+    impl Drop for TypeInfo {
+        fn drop(&mut self) {
+            match api() {
+                Ok(api) => {
+                    if let Some(release) = api.ReleaseTypeInfo {
+                        // SAFETY: `self.0` is the `OrtTypeInfo` this guard took
+                        // ownership of. It is not `Clone`, nothing else releases
+                        // it, and `drop` runs exactly once.
+                        unsafe { release(self.0.as_ptr()) };
+                    }
+                }
+                Err(e) => error!(
+                    "Cannot reach the ONNX Runtime API to release the type info: {}",
+                    e
+                ),
+            }
+        }
+    }
+
     pub(super) fn extract_inputs_count(session_ptr: *mut sys::OrtSession) -> Result<usize> {
         let f = api()?.SessionGetInputCount.unwrap();
         extract_io_count(f, session_ptr)
@@ -678,10 +886,9 @@ mod dangerous {
         let status = unsafe { f(session_ptr, &mut num_nodes) };
         // SAFETY: `status` is the value `f` (a `SessionGet{Input,Output}Count`
         // vtable member) just returned, so it is null or an `OrtStatus` this process
-        // owns and has not released. It is never dereferenced afterwards -- the
-        // `assert_null_pointer` below only compares the pointer value.
+        // owns and has not released, and it is not used again after ownership
+        // transfers here.
         unsafe { status_to_result(status) }.map_err(OrtError::InOutCount)?;
-        assert_null_pointer(status, "SessionStatus")?;
         (num_nodes != 0).then(|| ()).ok_or_else(|| {
             OrtError::InOutCount(OrtApiError::Msg("No nodes in model".to_owned()))
         })?;
@@ -711,13 +918,13 @@ mod dangerous {
             *const sys::OrtSession,
             usize,
             *mut sys::OrtAllocator,
-            *mut *mut i8,
+            *mut *mut c_char,
         ) -> *mut sys::OrtStatus },
         session_ptr: *mut sys::OrtSession,
         allocator_ptr: *mut sys::OrtAllocator,
         i: usize,
     ) -> Result<String> {
-        let mut name_bytes: *mut i8 = std::ptr::null_mut();
+        let mut name_bytes: *mut c_char = std::ptr::null_mut();
 
         let status = unsafe { f(session_ptr, i, allocator_ptr, &mut name_bytes) };
         // SAFETY: `status` is the value `f` (a `SessionGet{Input,Output}Name` vtable
@@ -725,12 +932,20 @@ mod dangerous {
         // and has not released, and it is not used again after ownership transfers
         // here.
         unsafe { status_to_result(status) }.map_err(OrtError::InputName)?;
-        assert_not_null_pointer(name_bytes, "InputName")?;
 
-        // FIXME: Is it safe to keep ownership of the memory?
-        let name = char_p_to_string(name_bytes)?;
+        // Ownership of the allocator's buffer moves into the guard immediately,
+        // before the fallible conversion below -- which is the whole point: the
+        // previous code copied the name into a `String` and then simply lost the
+        // pointer, with no `AllocatorFree` anywhere in the crate.
+        //
+        // SAFETY: `name_bytes` is whatever `f` wrote, i.e. null or a string
+        // `allocator_ptr` just allocated and nothing has freed. Ownership
+        // transfers here and only `AllocatedName::drop` frees it.
+        let name = unsafe { AllocatedName::from_raw(name_bytes, allocator_ptr) }
+            .ok_or_else(|| OrtError::PointerShouldNotBeNull("InputName".to_owned()))?;
 
-        Ok(name)
+        name.to_rust_string()
+        // `name` drops here: `AllocatorFree`.
     }
 
     pub(super) fn extract_input(
@@ -772,8 +987,8 @@ mod dangerous {
         session_ptr: *mut sys::OrtSession,
         i: usize,
     ) -> Result<(ElementType, Vec<Option<u32>>)> {
-        // Resolved before `typeinfo_ptr` exists, so an `Err` here cannot become
-        // one more early return that skips the `ReleaseTypeInfo` below.
+        // Resolved before `typeinfo` exists, so an `Err` here cannot become one
+        // more early return between the allocation and its guard.
         let api = api()?;
 
         let mut typeinfo_ptr: *mut sys::OrtTypeInfo = std::ptr::null_mut();
@@ -784,11 +999,21 @@ mod dangerous {
         // owns and has not released, and it is not used again after ownership
         // transfers here.
         unsafe { status_to_result(status) }.map_err(OrtError::GetTypeInfo)?;
-        assert_not_null_pointer(typeinfo_ptr, "TypeInfo")?;
+
+        // Ownership moves into the guard here, above every remaining `?`. The
+        // release used to be a single statement at the bottom of this function,
+        // which the seven `?` between here and there all skipped.
+        //
+        // SAFETY: `typeinfo_ptr` is whatever `f` wrote -- null, or an
+        // `OrtTypeInfo` this process owns and has not released. Ownership
+        // transfers here and only `TypeInfo::drop` releases it.
+        let typeinfo = unsafe { TypeInfo::from_raw(typeinfo_ptr) }
+            .ok_or_else(|| OrtError::PointerShouldNotBeNull("TypeInfo".to_owned()))?;
 
         let mut tensor_info_ptr: *const sys::OrtTensorTypeAndShapeInfo = std::ptr::null_mut();
-        let status =
-            unsafe { api.CastTypeInfoToTensorInfo.unwrap()(typeinfo_ptr, &mut tensor_info_ptr) };
+        let status = unsafe {
+            api.CastTypeInfoToTensorInfo.unwrap()(typeinfo.as_ptr(), &mut tensor_info_ptr)
+        };
         // SAFETY: `status` is the value `CastTypeInfoToTensorInfo` just returned, so
         // it is null or an `OrtStatus` this process owns and has not released, and
         // it is not used again after ownership transfers here.
@@ -820,7 +1045,9 @@ mod dangerous {
         //     info!("{} : dim {}={}", i, j, node_dims[j as usize]);
         // }
 
-        unsafe { api.ReleaseTypeInfo.unwrap()(typeinfo_ptr) };
+        // No `ReleaseTypeInfo` here: `typeinfo` releases it on the way out, on
+        // this path and on every `?` above.
+        drop(typeinfo);
 
         Ok((
             io_type,

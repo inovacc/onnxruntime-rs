@@ -6,7 +6,10 @@ use std::{
 };
 
 use onnxruntime::error::OrtDownloadError;
-use onnxruntime::tensor::OrtOwnedTensor;
+// `softmax` is an extension trait on any `ndarray::ArrayBase`, so it applies
+// directly to the `ArrayView` a `Value` hands back.
+use onnxruntime::tensor::ndarray_tensor::NdArrayTensor;
+use onnxruntime::Value;
 
 mod download {
     use super::*;
@@ -31,7 +34,7 @@ mod download {
             .build()
             .unwrap();
 
-        let mut session = environment
+        let session = environment
             .new_session_builder()
             .unwrap()
             .with_optimization_level(GraphOptimizationLevel::Basic)
@@ -93,16 +96,15 @@ mod download {
         }
 
         // Batch of 1
-        let input_tensor_values = vec![array];
+        let input = Value::from_array(array.view().into_dyn()).unwrap();
+        let input_name = session.inputs[0].name.clone();
 
         // Perform the inference
-        let outputs: Vec<
-            onnxruntime::tensor::OrtOwnedTensor<f32, ndarray::Dim<ndarray::IxDynImpl>>,
-        > = session.run(input_tensor_values).unwrap();
+        let outputs = session.run([(input_name.as_str(), &input)]).unwrap();
 
         // Downloaded model does not have a softmax as final layer; call softmax on second axis
         // and iterate on resulting probabilities, creating an index to later access labels.
-        let output: &OrtOwnedTensor<f32, _> = &outputs[0];
+        let output = outputs[0].try_view::<f32>().unwrap();
         let mut probabilities: Vec<(usize, f32)> = output
             .softmax(ndarray::Axis(1))
             .iter()
@@ -142,7 +144,7 @@ mod download {
             .build()
             .unwrap();
 
-        let mut session = environment
+        let session = environment
             .new_session_builder()
             .unwrap()
             .with_optimization_level(GraphOptimizationLevel::Basic)
@@ -185,14 +187,13 @@ mod download {
         });
 
         // Batch of 1
-        let input_tensor_values = vec![array];
+        let input = Value::from_array(array.view().into_dyn()).unwrap();
+        let input_name = session.inputs[0].name.clone();
 
         // Perform the inference
-        let outputs: Vec<
-            onnxruntime::tensor::OrtOwnedTensor<f32, ndarray::Dim<ndarray::IxDynImpl>>,
-        > = session.run(input_tensor_values).unwrap();
+        let outputs = session.run([(input_name.as_str(), &input)]).unwrap();
 
-        let output: &OrtOwnedTensor<f32, _> = &outputs[0];
+        let output = outputs[0].try_view::<f32>().unwrap();
         let mut probabilities: Vec<(usize, f32)> = output
             .softmax(ndarray::Axis(1))
             .iter()
@@ -241,7 +242,7 @@ mod download {
             .build()
             .unwrap();
 
-        let mut session = environment
+        let session = environment
             .new_session_builder()
             .unwrap()
             .with_optimization_level(GraphOptimizationLevel::Basic)
@@ -284,17 +285,20 @@ mod download {
         });
 
         // Just one input
-        let input_tensor_values = vec![array];
+        let input = Value::from_array(array.view().into_dyn()).unwrap();
+        let input_name = session.inputs[0].name.clone();
 
         // Perform the inference
-        let outputs: Vec<
-            onnxruntime::tensor::OrtOwnedTensor<f32, ndarray::Dim<ndarray::IxDynImpl>>,
-        > = session.run(input_tensor_values).unwrap();
+        let outputs = session.run([(input_name.as_str(), &input)]).unwrap();
 
         assert_eq!(outputs.len(), 1);
-        // `view()` rather than auto-deref: the view borrows the tensor, so it
-        // cannot outlive it. See `OrtOwnedTensor::view`.
-        let output = outputs[0].view();
+        // The output is reachable by the model's own name as well as by index,
+        // and both must be the same tensor.
+        assert!(outputs.get(&session.outputs[0].name).is_ok());
+        // `try_view::<f32>()`: the element type is checked against what the
+        // runtime reports, and the view borrows the value, so it cannot outlive
+        // it.
+        let output = outputs[0].try_view::<f32>().unwrap();
 
         // The image should have doubled in size
         assert_eq!(output.shape(), [1, 448, 448, 3]);

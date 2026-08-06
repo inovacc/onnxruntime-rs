@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
 use onnxruntime::{
-    environment::Environment, ndarray::Array, tensor::OrtOwnedTensor, GraphOptimizationLevel,
-    LoggingLevel,
+    environment::Environment, ndarray::Array, GraphOptimizationLevel, LoggingLevel, Value,
 };
 use tracing::Level;
 use tracing_subscriber::FmtSubscriber;
@@ -31,7 +30,7 @@ fn run() -> Result<(), Error> {
         .with_log_level(LoggingLevel::Info)
         .build()?;
 
-    let mut session = environment
+    let session = environment
         .new_session_builder()?
         .with_optimization_level(GraphOptimizationLevel::Basic)?
         .with_number_threads(1)?
@@ -59,13 +58,18 @@ fn run() -> Result<(), Error> {
     let array = Array::linspace(0.0_f32, 1.0, n as usize)
         .into_shape(input0_shape)
         .unwrap();
-    let input_tensor_values = vec![array];
+    // The `Value` owns a copy of the data: `CreateTensorWithDataAsOrtValue` only
+    // borrows what it is given, so the buffer has to belong to something whose
+    // lifetime is tied to the tensor.
+    let input = Value::from_array(array.view().into_dyn())?;
 
-    let outputs: Vec<OrtOwnedTensor<f32, _>> = session.run(input_tensor_values)?;
+    let input_name = session.inputs[0].name.clone();
+    let outputs = session.run([(input_name.as_str(), &input)])?;
 
-    // `view()` rather than auto-deref: the view borrows the tensor, so it cannot
-    // outlive it. See `OrtOwnedTensor::view`.
-    let output = outputs[0].view();
+    // `try_view::<f32>()` rather than a raw view: the element type is checked
+    // against what the runtime reports, and the view borrows the value, so it
+    // cannot outlive it.
+    let output = outputs[0].try_view::<f32>()?;
     assert_eq!(output.shape(), output0_shape.as_slice());
     for i in 0..5 {
         println!("Score for class [{}] =  {}", i, output[[0, i, 0, 0]]);

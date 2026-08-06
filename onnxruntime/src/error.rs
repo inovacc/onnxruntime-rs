@@ -170,6 +170,57 @@ pub enum OrtError {
     /// Error occurred when checking if ONNX tensor was properly initialized
     #[error("Failed to check if tensor")]
     IsTensorCheck,
+
+    /// A name was passed to `Session::run` that the model does not declare as an
+    /// input.
+    ///
+    /// The names the model *does* declare are carried along, because the
+    /// overwhelmingly likely cause is a typo or a stale assumption about the
+    /// graph, and the answer is one field away.
+    #[error("the model has no input named {name:?}; its inputs are {available:?}")]
+    UnknownInputName {
+        /// The name the caller supplied.
+        name: String,
+        /// Every input name the model declares, in the model's own order.
+        available: Vec<String>,
+    },
+    /// A model input received no value.
+    ///
+    /// `Run` requires a value per declared input, and the C API states the
+    /// input count "must also match the number of inputs passed to OrtApi::Run"
+    /// (`onnxruntime_c_api.h:1676`).
+    #[error("no value was supplied for the model input {name:?}")]
+    MissingInput {
+        /// The model input that went unfed.
+        name: String,
+    },
+    /// The same model input received more than one value.
+    #[error("more than one value was supplied for the model input {name:?}")]
+    DuplicateInput {
+        /// The model input that was fed twice.
+        name: String,
+    },
+    /// A supplied input's shape does not match the shape the model declares.
+    ///
+    /// A `None` in `expected` is a symbolic ("dynamic") dimension, which matches
+    /// any extent; only the concrete ones are compared.
+    #[error("input {name:?} has shape {actual:?}, but the model declares {expected:?}")]
+    InputShapeMismatch {
+        /// The model input the value was supplied for.
+        name: String,
+        /// The shape the runtime reports for the supplied tensor.
+        actual: Vec<i64>,
+        /// The shape the model declares; `None` is a dynamic dimension.
+        expected: Vec<Option<u32>>,
+    },
+    /// A result set was asked for an output name the model does not produce.
+    #[error("this run produced no output named {name:?}; it produced {available:?}")]
+    UnknownOutputName {
+        /// The name the caller asked for.
+        name: String,
+        /// Every output name the model produces, in the model's own order.
+        available: Vec<String>,
+    },
 }
 
 /// Error used when dimensions of input (from model and from inference call)
@@ -367,11 +418,14 @@ impl Drop for Status {
     }
 }
 
-pub(crate) fn assert_null_pointer<T>(ptr: *const T, name: &str) -> Result<()> {
-    ptr.is_null()
-        .then(|| ())
-        .ok_or_else(|| OrtError::PointerShouldBeNull(name.to_owned()))
-}
+// `assert_null_pointer` used to live here. Its only seven callers were in
+// `session.rs`, each one placed *after* the `status_to_result(status)?` that had
+// already consumed and released the same status -- so each was checking a
+// pointer whose value was, by construction, null on every path that reached it:
+// a non-null status makes `status_to_result` return `Err`, and the `?` returns
+// before the assertion. It was never UB (the pointer was only compared, never
+// dereferenced) and it never fired; it was dead code that read like a check.
+// Removed with those callers.
 
 pub(crate) fn assert_not_null_pointer<T>(ptr: *const T, name: &str) -> Result<()> {
     (!ptr.is_null())
