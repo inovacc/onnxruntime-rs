@@ -1,0 +1,73 @@
+error[E0277]: `NonNull<onnxruntime_sys::OrtRunOptions>` cannot be shared between threads safely
+  --> tests/ui/run_options_not_send.rs:58:24
+   |
+58 |       std::thread::spawn(move || {
+   |  _____------------------_^
+   | |     |
+   | |     required by a bound introduced by this call
+59 | |         let _ = options.unset_terminate();
+60 | |     });
+   | |_____^ `NonNull<onnxruntime_sys::OrtRunOptions>` cannot be shared between threads safely
+   |
+   = help: within `run_options::Shared`, the trait `Sync` is not implemented for `NonNull<onnxruntime_sys::OrtRunOptions>`
+note: required because it appears within the type `run_options::Shared`
+  --> src/run_options.rs
+   |
+   | struct Shared {
+   |        ^^^^^^
+   = note: required for `Arc<run_options::Shared>` to implement `Send`
+note: required because it appears within the type `onnxruntime::RunOptions`
+  --> src/run_options.rs
+   |
+   | pub struct RunOptions {
+   |            ^^^^^^^^^^
+note: required because it's used within this closure
+  --> tests/ui/run_options_not_send.rs:58:24
+   |
+58 |     std::thread::spawn(move || {
+   |                        ^^^^^^^
+note: required by a bound in `spawn`
+  --> $RUST/std/src/thread/functions.rs
+   |
+   | pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+   |        ----- required by a bound in this function
+...
+   |     F: Send + 'static,
+   |        ^^^^ required by this bound in `spawn`
+
+error[E0277]: `NonNull<onnxruntime_sys::OrtRunOptions>` cannot be sent between threads safely
+  --> tests/ui/run_options_not_send.rs:58:24
+   |
+58 |       std::thread::spawn(move || {
+   |  _____------------------_^
+   | |     |
+   | |     required by a bound introduced by this call
+59 | |         let _ = options.unset_terminate();
+60 | |     });
+   | |_____^ `NonNull<onnxruntime_sys::OrtRunOptions>` cannot be sent between threads safely
+   |
+   = help: within `run_options::Shared`, the trait `Send` is not implemented for `NonNull<onnxruntime_sys::OrtRunOptions>`
+note: required because it appears within the type `run_options::Shared`
+  --> src/run_options.rs
+   |
+   | struct Shared {
+   |        ^^^^^^
+   = note: required for `Arc<run_options::Shared>` to implement `Send`
+note: required because it appears within the type `onnxruntime::RunOptions`
+  --> src/run_options.rs
+   |
+   | pub struct RunOptions {
+   |            ^^^^^^^^^^
+note: required because it's used within this closure
+  --> tests/ui/run_options_not_send.rs:58:24
+   |
+58 |     std::thread::spawn(move || {
+   |                        ^^^^^^^
+note: required by a bound in `spawn`
+  --> $RUST/std/src/thread/functions.rs
+   |
+   | pub fn spawn<F, T>(f: F) -> JoinHandle<T>
+   |        ----- required by a bound in this function
+...
+   |     F: Send + 'static,
+   |        ^^^^ required by this bound in `spawn`

@@ -24,6 +24,7 @@ use crate::{
     environment::Environment,
     error::{OrtApiError, OrtError, Result, assert_not_null_pointer, status_to_result},
     outputs::Outputs,
+    run_options::RunOptions,
 };
 
 #[cfg(feature = "model-fetching")]
@@ -576,6 +577,104 @@ impl<'a> Session<'a> {
         &'i self,
         inputs: impl IntoIterator<Item = (&'i str, &'i Value)>,
     ) -> Result<Outputs> {
+        // SAFETY: null is what `run_inner` accepts as "no options", and the C
+        // API documents it as "will use a default ::OrtRunOptions"
+        // (`onnxruntime_c_api.h:1412`) -- which is precisely what this signature
+        // means. There is no object to keep alive on this path.
+        unsafe { self.run_inner(inputs, std::ptr::null()) }
+    }
+
+    /// Runs the model with explicit [`RunOptions`] -- the form that can be
+    /// cancelled.
+    ///
+    /// Identical to [`run`](Self::run) in every other respect: same inputs, same
+    /// validation, same outputs, same errors. `run` passes a null
+    /// `run_options`, which the C API defines as "will use a default
+    /// ::OrtRunOptions" (`onnxruntime_c_api.h:1412`); this passes a real one.
+    ///
+    /// # Cancelling
+    ///
+    /// `options` is borrowed, not moved, so the caller keeps it -- and keeps the
+    /// [`TerminateHandle`](crate::TerminateHandle)s taken from it. A handle sent
+    /// to another thread can terminate this call while it is running
+    /// (`onnxruntime_c_api.h:1854`), which surfaces here as
+    /// [`OrtError::Run`] carrying `Exiting due to terminate flag being set to
+    /// true.`
+    ///
+    /// A terminated run leaves the options with the flag still set, so the
+    /// *next* call would fail at once; [`RunOptions::unset_terminate`] is what
+    /// clears it, and the C API documents that this is exactly what it is for
+    /// (`onnxruntime_c_api.h:1864`).
+    ///
+    /// Note what this does **not** change: [`Session`] is still `Send` and not
+    /// `Sync`. What crosses the thread boundary is the terminate capability, not
+    /// the session and not the options.
+    ///
+    /// # Errors
+    ///
+    /// The same set as [`run`](Self::run). A cancelled inference is an
+    /// [`OrtError::Run`] like any other runtime-reported failure; this crate
+    /// does not give it a distinct variant, because distinguishing it would mean
+    /// matching on ONNX Runtime's message text.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use std::error::Error;
+    /// # use onnxruntime::{environment::Environment, ndarray::Array, RunOptions, Value};
+    /// # fn main() -> Result<(), Box<dyn Error>> {
+    /// # let environment = Environment::builder().with_name("example").build()?;
+    /// # let session = environment.new_session_builder()?.with_model_from_file("model.onnx")?;
+    /// let array = Array::linspace(0.0_f32, 1.0, 100);
+    /// let input = Value::from_array(array.view().into_dyn())?;
+    ///
+    /// let options = RunOptions::new()?;
+    /// let outputs = session.run_with_options(
+    ///     [(session.inputs[0].name.as_str(), &input)],
+    ///     &options,
+    /// )?;
+    /// # let _ = outputs;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn run_with_options<'i>(
+        &'i self,
+        inputs: impl IntoIterator<Item = (&'i str, &'i Value)>,
+        options: &RunOptions,
+    ) -> Result<Outputs> {
+        // SAFETY: `options.as_ptr()` is the live `OrtRunOptions` that
+        // `RunOptions` owns. `options` is borrowed for the whole of this call,
+        // so neither it nor the `Arc` behind it can be dropped before
+        // `run_inner` returns, which is exactly the validity window `run_inner`
+        // requires. A `TerminateHandle` may write the terminate flag through the
+        // same object concurrently; that is the documented use of these options
+        // (`onnxruntime_c_api.h:1854`) and is why `Run` takes them as `const*`
+        // (`:1424`).
+        unsafe { self.run_inner(inputs, options.as_ptr()) }
+    }
+
+    /// The body of [`run`](Self::run) and
+    /// [`run_with_options`](Self::run_with_options).
+    ///
+    /// The two differ in one argument and nothing else, so they share one
+    /// implementation rather than one being a copy of the other that can drift.
+    ///
+    /// # Safety
+    ///
+    /// `run_options_ptr` must be either null -- the C API's "use a default
+    /// ::OrtRunOptions" (`onnxruntime_c_api.h:1412`) -- or a pointer to a live
+    /// `OrtRunOptions` that stays valid for the whole of this call.
+    ///
+    /// This is an `unsafe fn` rather than a private safe one for the same reason
+    /// [`crate::char_p_to_string`] is: a safe function that hands a raw pointer
+    /// to the C API states its precondition nowhere and enforces it with
+    /// nothing. Marking it makes each of the two call sites say, individually,
+    /// why the pointer it passes satisfies the contract.
+    unsafe fn run_inner<'i>(
+        &'i self,
+        inputs: impl IntoIterator<Item = (&'i str, &'i Value)>,
+        run_options_ptr: *const sys::OrtRunOptions,
+    ) -> Result<Outputs> {
         // Resolved before anything else in this frame, so that a load failure
         // cannot become an early return sitting in the middle of the C calls
         // below.
@@ -612,15 +711,16 @@ impl<'a> Session<'a> {
 
         let mut slots = OutputSlots::new(self.outputs.len());
 
-        let run_options_ptr: *const sys::OrtRunOptions = std::ptr::null();
-
         // SAFETY: `self.session_ptr` is the live `OrtSession` this `Session`
         // owns; only `Drop` releases it and `self` is borrowed for this call.
-        // `run_options_ptr` is null, which the C API documents as "will use a
-        // default ::OrtRunOptions" (onnxruntime_c_api.h:1412). The two name
-        // arrays and the value array are alive for the whole call -- they are
-        // locals of this frame that no `?` between here and the return can drop
-        // early -- and each `len` is exactly the array it describes.
+        // `run_options_ptr` is null or a live `OrtRunOptions` valid for this
+        // whole call, which is this function's own contract; `Run` declares it
+        // `_In_opt_ const OrtRunOptions*` (onnxruntime_c_api.h:1424) and
+        // documents null as "will use a default ::OrtRunOptions" (:1412), so
+        // both forms are the documented ones. The two name arrays and the value
+        // array are alive for the whole call -- they are locals of this frame
+        // that no `?` between here and the return can drop early -- and each
+        // `len` is exactly the array it describes.
         // `slots.as_mut_ptr()` points at `self.outputs.len()` writable slots,
         // matching `output_name_ptrs.len()`, and starts as all-null, which the C
         // API documents as the "allocate them for me" form

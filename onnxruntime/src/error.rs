@@ -36,6 +36,13 @@ pub enum OrtError {
     /// Error occurred when creating an ONNX session
     #[error("Failed to create session: {0}")]
     Session(OrtApiError),
+    /// Error occurred when creating an ONNX `OrtRunOptions`
+    #[error("Failed to create run options: {0}")]
+    CreateRunOptions(OrtApiError),
+    /// Error occurred when reading or writing a per-run option -- the tag, or
+    /// the terminate flag.
+    #[error("Failed to configure run options: {0}")]
+    RunOptions(OrtApiError),
     /// Error occurred when creating an ONNX allocator
     #[error("Failed to get allocator: {0}")]
     Allocator(OrtApiError),

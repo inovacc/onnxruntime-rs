@@ -584,9 +584,33 @@ fn count_f32_equal(value: *mut sys::OrtValue, n: usize, v: f32) -> usize {
     }
 }
 
-/// One `Run`, with caller-controlled output slots.
+/// One `Run`, with caller-controlled output slots and the default run options.
 fn raw_run(
     session: *mut sys::OrtSession,
+    inputs: &[(&CStr, *const sys::OrtValue)],
+    output_names: &[&CStr],
+    slots: &mut [*mut sys::OrtValue],
+) -> Result<(), OrtFailure> {
+    // SAFETY: null is what this function's own contract passes on, and the C API
+    // documents it as "will use a default ::OrtRunOptions"
+    // (`onnxruntime_c_api.h:1412`). There is no object to keep alive.
+    unsafe { raw_run_with_options(session, ptr::null(), inputs, output_names, slots) }
+}
+
+/// One `Run`, with caller-controlled output slots **and** caller-controlled run
+/// options.
+///
+/// # Safety
+///
+/// `run_options` must be either null -- the C API's "use a default
+/// ::OrtRunOptions" (`onnxruntime_c_api.h:1412`) -- or a live `OrtRunOptions`
+/// that stays valid for the whole of this call. Another thread setting its
+/// terminate flag concurrently is *not* a violation of that: it is the
+/// documented use of these options (`:1854`), which is why `Run` takes them as
+/// `const*` (`:1424`).
+unsafe fn raw_run_with_options(
+    session: *mut sys::OrtSession,
+    run_options: *const sys::OrtRunOptions,
     inputs: &[(&CStr, *const sys::OrtValue)],
     output_names: &[&CStr],
     slots: &mut [*mut sys::OrtValue],
@@ -596,15 +620,15 @@ fn raw_run(
     let in_values: Vec<*const sys::OrtValue> = inputs.iter().map(|(_, v)| *v).collect();
     let out_names: Vec<*const i8> = output_names.iter().map(|n| n.as_ptr()).collect();
     // SAFETY: `session` is a live `OrtSession` the caller owns for the duration of
-    // this call. A null `run_options` is documented as "use a default
-    // ::OrtRunOptions" (`onnxruntime_c_api.h:1412`). The three pointer arrays and
-    // the slot array are locals of this frame, alive across the call, and each
-    // length argument is exactly the array it describes. The `CStr`s the name
-    // pointers borrow are owned by the caller and outlive the call.
+    // this call, and `run_options` is null or live for it, which is this
+    // function's own contract. The three pointer arrays and the slot array are
+    // locals of this frame, alive across the call, and each length argument is
+    // exactly the array it describes. The `CStr`s the name pointers borrow are
+    // owned by the caller and outlive the call.
     check(unsafe {
         api().Run.unwrap()(
             session,
-            ptr::null(),
+            run_options,
             in_names.as_ptr(),
             in_values.as_ptr(),
             in_values.len(),
@@ -613,6 +637,86 @@ fn raw_run(
             slots.as_mut_ptr(),
         )
     })
+}
+
+// ---------------------------------------------------------------------------
+// Run options, raw — the T2-02 half of Q2
+// ---------------------------------------------------------------------------
+
+/// A raw `OrtRunOptions`, released on drop.
+///
+/// Deliberately not `onnxruntime::RunOptions`: the safe type never exposes its
+/// pointer, and these probes hand it straight to `Run` alongside slots the safe
+/// layer will not let them control.
+struct RawRunOptions(*mut sys::OrtRunOptions);
+
+impl RawRunOptions {
+    fn new() -> Self {
+        let mut out: *mut sys::OrtRunOptions = ptr::null_mut();
+        // SAFETY: `out` is a live out-parameter this frame owns, and
+        // `CreateRunOptions` is declared `_Outptr_ OrtRunOptions** out`
+        // (`onnxruntime_c_api.h:1785`), so it only writes through it. Ownership
+        // transfers to the `RawRunOptions`, released once in `Drop`.
+        expect(
+            unsafe { api().CreateRunOptions.unwrap()(&mut out) },
+            "CreateRunOptions",
+        );
+        assert!(!out.is_null(), "CreateRunOptions returned null");
+        RawRunOptions(out)
+    }
+
+    fn terminate(&self) -> RawTerminate {
+        RawTerminate(self.0)
+    }
+
+    fn unset_terminate(&self) {
+        // SAFETY: `self.0` is the live `OrtRunOptions` this type owns; the call
+        // writes exactly one field (`core/framework/run_options.cc:56-59`).
+        expect(
+            unsafe { api().RunOptionsUnsetTerminate.unwrap()(self.0) },
+            "RunOptionsUnsetTerminate",
+        );
+    }
+}
+
+impl Drop for RawRunOptions {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is the `OrtRunOptions` this type owns, non-null since
+        // construction asserted it, released exactly once here. Every
+        // `RawTerminate` taken from it is a `Copy` handle held only by threads
+        // this frame joins before returning, so none outlives this.
+        unsafe { api().ReleaseRunOptions.unwrap()(self.0) };
+    }
+}
+
+/// The terminate capability of a [`RawRunOptions`], as a `Send` value.
+///
+/// The mirror of `onnxruntime::TerminateHandle`, minus the `Arc` — the probes
+/// that use one always join the thread holding it before the `RawRunOptions`
+/// drops, so lifetime is established by `join` rather than by refcount.
+#[derive(Clone, Copy)]
+struct RawTerminate(*mut sys::OrtRunOptions);
+
+// SAFETY: this asserts only that the terminate capability may be moved to
+// another thread. `onnxruntime_c_api.h:1854` states exactly that: "If a
+// currently executing session needs to be force terminated, this can be called
+// from another thread to force it to fail with an error." The type exposes one
+// method, which makes that one call and nothing else, and the object it points
+// at is kept alive by the `RawRunOptions` in the frame that joins the thread.
+unsafe impl Send for RawTerminate {}
+
+impl RawTerminate {
+    fn fire(self) {
+        // SAFETY: `self.0` is the live `OrtRunOptions` of the `RawRunOptions`
+        // this handle came from, which the spawning frame keeps alive until it
+        // has joined this thread. `RunOptionsSetTerminate` writes one field
+        // (`core/framework/run_options.cc:51-53`), concurrently with a `Run`
+        // reading the same options — which is the documented use above.
+        expect(
+            unsafe { api().RunOptionsSetTerminate.unwrap()(self.0) },
+            "RunOptionsSetTerminate",
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1113,6 +1217,329 @@ fn release_unless_taken(pre: *mut sys::OrtValue, slot_after: *mut sys::OrtValue,
     // allocator reported no free, so this frame is still its sole owner and
     // releases it exactly once here.
     unsafe { api().ReleaseValue.unwrap()(pre) };
+}
+
+// ---------------------------------------------------------------------------
+// Q2d — the terminate path, which T2-00 recorded as NOT measured
+// ---------------------------------------------------------------------------
+
+/// bert_toy ids must be in `0..99` and sequences at most 512 long
+/// (`tests/data/README.md`). This feed is sized so one inference lasts long
+/// enough to be caught part-way; nothing else about it is load-bearing.
+const TERM_BATCH: i64 = 16;
+const TERM_SEQ: i64 = 512;
+const TERM_VOCAB: i64 = 99;
+
+/// **Q2d.** What does a **terminated** `Run` do to the caller's output slots?
+///
+/// T2-00 measured three failure classes — pre-execution, mid-execution kernel
+/// error, and mid-execution output-shape rejection — and found ONNX Runtime
+/// leaves the caller's `OrtValue` completely alone in all three, with zero
+/// `Free` calls through a caller-supplied allocator. Termination was **not** one
+/// of those three, and that report says so explicitly: "re-measure the terminate
+/// path in T2-02". This is that measurement, on the same instruments.
+///
+/// Three sub-cases, because they are not the same event:
+///
+/// 1. **flag pre-set, one caller-owned slot** — the run fails at its very first
+///    executor step (`core/framework/stream_execution_context.cc:232-237`), so
+///    no kernel has run.
+/// 2. **flag pre-set, all slots null** — does the runtime allocate into them
+///    before deciding to fail?
+/// 3. **flag set mid-run from another thread** — the only one of the three with
+///    real intermediate state to abandon, and the one the feature actually
+///    creates. A caller-owned slot and a null slot in the same run.
+///
+/// Sub-case 3 depends on wall-clock timing, which is one more reason this whole
+/// binary is `#[ignore]`d: it is a measurement, not a regression test.
+#[test]
+#[ignore = "T2-02 contract probe (closes the T2-00 terminate gap); run with --ignored"]
+fn q2d_terminate_path_output_slots() {
+    // ---- 1: flag pre-set, caller-owned slot ------------------------------
+    {
+        let model = data_dir().join("test_voice_commands/model.onnx");
+        let (inputs, outputs) = model_io(&model);
+        let in_name = CString::new(inputs[0].as_str()).unwrap();
+        let out_name = CString::new(outputs[0].as_str()).unwrap();
+        let session = RawSession::open(&model, "q2d_preset");
+
+        let mem = MemInfo::cpu(sys::OrtAllocatorType::OrtDeviceAllocator);
+        let mut alloc = CountingAllocator::boxed(&mem);
+        let good = Borrowed::new(&mem, vec![0.25f32; 6], &[1, 6]);
+        let pre = alloc_tensor(
+            &mut alloc,
+            &[1, 26],
+            sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        );
+        fill_f32(pre, 26, SENTINEL);
+        let frees_before = alloc.frees();
+
+        let options = RawRunOptions::new();
+        options.terminate().fire();
+
+        let mut slots = [pre];
+        // SAFETY: `options.0` is the live `OrtRunOptions` `options` owns, and
+        // `options` outlives this statement.
+        let result = unsafe {
+            raw_run_with_options(
+                session.session,
+                options.0,
+                &[(in_name.as_c_str(), good.value.cast_const())],
+                &[out_name.as_c_str()],
+                &mut slots,
+            )
+        };
+        report_failure_case(
+            "d1 terminate flag pre-set, caller-owned slot",
+            &result,
+            pre,
+            slots[0],
+        );
+        let freed = alloc.frees() - frees_before;
+        println!("  caller allocator Free calls during the terminated Run: {freed}");
+        println!(
+            "  caller's buffer: {}/26 sentinels left",
+            count_f32_equal(pre, 26, SENTINEL)
+        );
+        readback_if_intact(pre, slots[0], freed);
+        assert!(
+            result.is_err(),
+            "a pre-set terminate flag must fail the run, or this probe measures nothing"
+        );
+        release_unless_taken(pre, slots[0], freed);
+
+        // And the same options, unset, run the same feed to completion — the
+        // reuse `onnxruntime_c_api.h:1864` documents, measured at the raw level.
+        options.unset_terminate();
+        let pre2 = alloc_tensor(
+            &mut alloc,
+            &[1, 26],
+            sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        );
+        fill_f32(pre2, 26, SENTINEL);
+        let mut slots = [pre2];
+        // SAFETY: as above.
+        let reused = unsafe {
+            raw_run_with_options(
+                session.session,
+                options.0,
+                &[(in_name.as_c_str(), good.value.cast_const())],
+                &[out_name.as_c_str()],
+                &mut slots,
+            )
+        };
+        println!(
+            "  after RunOptionsUnsetTerminate, the SAME options: {} ({}/26 sentinels left)",
+            match &reused {
+                Ok(()) => "Run OK".to_owned(),
+                Err(e) => format!("Run FAILED: {e}"),
+            },
+            count_f32_equal(pre2, 26, SENTINEL)
+        );
+        // SAFETY: the slot still holds this frame's own `OrtValue` (asserted by
+        // the print above showing the run wrote into it rather than replacing
+        // it), released exactly once here.
+        unsafe { api().ReleaseValue.unwrap()(pre2) };
+    }
+
+    // ---- 2: flag pre-set, all slots null ---------------------------------
+    {
+        let model = data_dir().join("bert_toy_optimized.onnx");
+        let (inputs, outputs) = model_io(&model);
+        let session = RawSession::open(&model, "q2d_null_slots");
+        let mem = MemInfo::cpu(sys::OrtAllocatorType::OrtDeviceAllocator);
+
+        const SEQ: usize = 4;
+        let ids = Borrowed::new(&mem, vec![7i64; SEQ], &[1, SEQ as i64]);
+        let types = Borrowed::new(&mem, vec![0i64; SEQ], &[1, SEQ as i64]);
+        let mask = Borrowed::new(&mem, vec![1i64; SEQ], &[1, SEQ as i64]);
+        let in_names: Vec<CString> = inputs
+            .iter()
+            .map(|n| CString::new(n.as_str()).unwrap())
+            .collect();
+        let out_names: Vec<CString> = outputs
+            .iter()
+            .map(|n| CString::new(n.as_str()).unwrap())
+            .collect();
+
+        let options = RawRunOptions::new();
+        options.terminate().fire();
+
+        let mut slots = [ptr::null_mut(), ptr::null_mut()];
+        // SAFETY: as in sub-case 1.
+        let result = unsafe {
+            raw_run_with_options(
+                session.session,
+                options.0,
+                &[
+                    (in_names[0].as_c_str(), ids.value.cast_const()),
+                    (in_names[1].as_c_str(), types.value.cast_const()),
+                    (in_names[2].as_c_str(), mask.value.cast_const()),
+                ],
+                &out_names.iter().map(|n| n.as_c_str()).collect::<Vec<_>>(),
+                &mut slots,
+            )
+        };
+        println!("Q2 d2 terminate flag pre-set, ALL slots null:");
+        match &result {
+            Ok(()) => println!("  Run SUCCEEDED (no failure was produced)"),
+            Err(e) => println!("  Run failed: {e}"),
+        }
+        for (i, slot) in slots.iter().enumerate() {
+            println!(
+                "  slot {i}: {}",
+                if slot.is_null() {
+                    "still null".to_owned()
+                } else {
+                    format!("written ({slot:p}) — the runtime allocated into it")
+                }
+            );
+        }
+        assert!(
+            result.is_err(),
+            "a pre-set terminate flag must fail the run"
+        );
+        for slot in slots {
+            if !slot.is_null() {
+                // SAFETY: a non-null slot holds an `OrtValue` the runtime
+                // allocated into an array this frame owns; nothing else owns it
+                // and it is released exactly once here.
+                unsafe { api().ReleaseValue.unwrap()(slot) };
+            }
+        }
+    }
+
+    // ---- 3: flag set MID-RUN from another thread --------------------------
+    {
+        let model = data_dir().join("bert_toy_optimized.onnx");
+        let (inputs, outputs) = model_io(&model);
+        let session = RawSession::open(&model, "q2d_midrun");
+        let mem = MemInfo::cpu(sys::OrtAllocatorType::OrtDeviceAllocator);
+        let mut alloc = CountingAllocator::boxed(&mem);
+
+        let cells = (TERM_BATCH * TERM_SEQ) as usize;
+        let ids = Borrowed::new(
+            &mem,
+            (0..cells).map(|i| (i as i64) % TERM_VOCAB).collect(),
+            &[TERM_BATCH, TERM_SEQ],
+        );
+        let types = Borrowed::new(&mem, vec![0i64; cells], &[TERM_BATCH, TERM_SEQ]);
+        let mask = Borrowed::new(&mem, vec![1i64; cells], &[TERM_BATCH, TERM_SEQ]);
+        let in_names: Vec<CString> = inputs
+            .iter()
+            .map(|n| CString::new(n.as_str()).unwrap())
+            .collect();
+        let out_names: Vec<CString> = outputs
+            .iter()
+            .map(|n| CString::new(n.as_str()).unwrap())
+            .collect();
+        let feed = [
+            (in_names[0].as_c_str(), ids.value.cast_const()),
+            (in_names[1].as_c_str(), types.value.cast_const()),
+            (in_names[2].as_c_str(), mask.value.cast_const()),
+        ];
+        let out_refs: Vec<&CStr> = out_names.iter().map(|n| n.as_c_str()).collect();
+
+        // Baseline: how long an uninterrupted run of this feed takes, so the
+        // watchdog can be aimed at the middle of it.
+        let mut warm = [ptr::null_mut(), ptr::null_mut()];
+        let began = Instant::now();
+        let baseline_result = raw_run(session.session, &feed, &out_refs, &mut warm);
+        let baseline = began.elapsed();
+        for slot in warm {
+            if !slot.is_null() {
+                // SAFETY: as in sub-case 2.
+                unsafe { api().ReleaseValue.unwrap()(slot) };
+            }
+        }
+        println!(
+            "Q2 d3 uninterrupted [{TERM_BATCH}, {TERM_SEQ}] baseline: {baseline:?} ({})",
+            match &baseline_result {
+                Ok(()) => "Run OK".to_owned(),
+                Err(e) => format!("Run FAILED: {e}"),
+            }
+        );
+        assert!(
+            baseline_result.is_ok(),
+            "the baseline feed must succeed, or the mid-run case measures nothing"
+        );
+
+        // Slot 0 pre-allocated at the shape this feed implies, sentinel-filled;
+        // slot 1 left null, so one terminated run carries both slot kinds.
+        let elements = (TERM_BATCH * TERM_SEQ * TERM_VOCAB) as usize;
+        let pre = alloc_tensor(
+            &mut alloc,
+            &[TERM_BATCH, TERM_SEQ, TERM_VOCAB],
+            sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+        );
+        fill_f32(pre, elements, SENTINEL);
+        let frees_before = alloc.frees();
+        let pre_addr = data_addr(pre);
+
+        let options = RawRunOptions::new();
+        let fire_after = baseline / 2;
+        let trigger = options.terminate();
+        let watchdog = std::thread::spawn(move || {
+            std::thread::sleep(fire_after);
+            trigger.fire();
+        });
+
+        let mut slots = [pre, ptr::null_mut()];
+        let began = Instant::now();
+        // SAFETY: `options.0` is the live `OrtRunOptions` `options` owns, and
+        // `options` outlives both this call and the `join` below. The watchdog
+        // thread writing its terminate flag concurrently is the documented use
+        // (`onnxruntime_c_api.h:1854`).
+        let result = unsafe {
+            raw_run_with_options(session.session, options.0, &feed, &out_refs, &mut slots)
+        };
+        let interrupted = began.elapsed();
+        watchdog.join().expect("the watchdog must not panic");
+
+        report_failure_case(
+            "d3 terminated MID-RUN from another thread, caller-owned slot 0",
+            &result,
+            pre,
+            slots[0],
+        );
+        let freed = alloc.frees() - frees_before;
+        println!("  caller allocator Free calls during the terminated Run: {freed}");
+        println!(
+            "  slot 1 (started null): {}",
+            if slots[1].is_null() {
+                "still null".to_owned()
+            } else {
+                format!("written ({:p})", slots[1])
+            }
+        );
+        println!(
+            "  timing: baseline {baseline:?}, watchdog at {fire_after:?}, run returned after \
+             {interrupted:?} — mid-execution interruption {}",
+            if result.is_err() && interrupted < baseline {
+                "SUPPORTED"
+            } else {
+                "NOT shown"
+            }
+        );
+        if freed == 0 && slots[0] == pre {
+            println!(
+                "  caller's buffer: still at {pre_addr:#x}, {}/{elements} sentinels left",
+                count_f32_equal(pre, elements, SENTINEL)
+            );
+        }
+        readback_if_intact(pre, slots[0], freed);
+        if result.is_ok() {
+            println!(
+                "  NOTE: this run was NOT interrupted (the watchdog fired too late). The \
+                 mid-run half of Q2d is therefore UNMEASURED on this machine, not answered."
+            );
+        }
+        if !slots[1].is_null() {
+            // SAFETY: as in sub-case 2.
+            unsafe { api().ReleaseValue.unwrap()(slots[1]) };
+        }
+        release_unless_taken(pre, slots[0], freed);
+    }
 }
 
 // ===========================================================================
