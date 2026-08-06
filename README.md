@@ -1,6 +1,6 @@
 # onnxruntime-rs
 
-<!-- rev:003 (RFC 3339) 2026-08-05T21:58:03Z -->
+<!-- rev:004 (RFC 3339) 2026-08-06T06:15:05Z -->
 
 Rust bindings to [Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime)
 C API, targeting **ONNX Runtime 1.28.0**.
@@ -13,12 +13,16 @@ crates carry `publish = false`.
 
 | Path | State |
 |---|---|
-| [`onnxruntime-sys`](onnxruntime-sys) | Low-level bindings to the C API. Retargeted to 1.28.0. This is what currently builds. |
-| [`onnxruntime`](onnxruntime) | High-level safe API. Written against 1.8 semantics, **does not compile**, and is excluded from the workspace. It is rebuilt separately. |
+| [`onnxruntime-sys`](onnxruntime-sys) | Low-level bindings to the C API. Retargeted to 1.28.0. |
+| [`onnxruntime`](onnxruntime) | High-level safe API, rebuilt on the 1.28 bindings. |
 
-The workspace deliberately lists only `onnxruntime-sys` as a member and
-`onnxruntime` under `exclude`. If `cargo build` ever starts trying to compile the
-safe crate, the exclusion was lost.
+Both are workspace members, and both are covered by `[workspace.lints]` — the two
+deny-level unsafe-discipline lints (`unsafe_op_in_unsafe_fn`,
+`clippy::undocumented_unsafe_blocks`) apply to the whole workspace.
+
+`onnxruntime` was `exclude`d from the workspace for the duration of the
+retarget, because it was written against ONNX Runtime 1.8 semantics and did not
+survive the binding regeneration. It rejoined once it was rebuilt.
 
 ## Supported targets
 
@@ -151,8 +155,8 @@ yourself; it must serve C API v28 or newer.
 ### 3. Build and test
 
 ```powershell
-cargo build
-cargo test -p onnxruntime-sys
+cargo build --workspace
+cargo test --workspace
 ```
 
 The tests **fail loudly rather than skip** when no runtime is present. That is
@@ -160,7 +164,7 @@ deliberate: a test that quietly passes without having loaded anything reports
 success it did not earn. If `ORT_DYLIB_PATH` names a file that is not there, the
 failure says which file.
 
-Three test files:
+### `onnxruntime-sys`
 
 - `tests/bindings_shape.rs` — ABI-shape assertions on the generated bindings
   (`ORT_API_VERSION`, `size_of::<OrtApi>()`, newtype enums, and that no linkable
@@ -172,6 +176,22 @@ Three test files:
   `onnxruntime/tests/data/upsample.onnx`, runs it, and compares all 48 output
   values against the nearest-neighbour 2× upsample the operator is defined to
   perform.
+
+### `onnxruntime`
+
+- unit tests in `src/` — element-type totality, `Value` ownership and the
+  `try_view` type gate, environment and memory-info lifecycles.
+- `tests/ui.rs` — **compile-fail** fixtures. Some of the defects fixed here were
+  defects of what the API *permitted*; no runtime assertion can prove a
+  construction is no longer expressible, only a failed compile can.
+- `tests/run_failure.rs` — a per-thread counting allocator, proving a *failed*
+  inference returns every Rust byte it took. Each measurement is paired with a
+  control that leaks deliberately, so the instrument is shown able to fail.
+- `tests/tier1.rs` — the encoder end to end: `i64` token ids into
+  `bert_toy_optimized.onnx`, `f32` logits out, plus a golden comparison against
+  an expected-output `.pb` ONNX Runtime itself wrote, and a negative control
+  that perturbs one input value and requires the comparison to fail. Fixture
+  provenance and licence: [`onnxruntime/tests/data/README.md`](onnxruntime/tests/data/README.md).
 
 These are machine results, not a claim that the crate is correct.
 

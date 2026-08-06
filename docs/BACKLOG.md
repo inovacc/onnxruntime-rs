@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:002 (RFC 3339) 2026-08-06T04:31:55Z -->
+<!-- rev:003 (RFC 3339) 2026-08-06T06:15:05Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -10,10 +10,12 @@ This file exists because these findings were previously recorded only in a
 gitignored scratch ledger (`.superpowers/sdd/progress.md`), which would have
 evaporated on merge. A finding is committed when it is found.
 
-Every entry below came out of the whole-branch review of
+Entries BL-001 to BL-012 came out of the whole-branch review of
 `feat/ort-1.28-foundation` (Plan 1, the `onnxruntime-sys` ORT 1.28 foundation)
-and carries that review's triage: **fix in Plan 2**, or **accepted and
-recorded**.
+and carry that review's triage: **fix in Plan 2**, or **accepted and recorded**.
+BL-013 onwards were found during Plan 2 itself and are grouped separately below,
+because "fix in Plan 2" stopped being a meaningful destination once Plan 2
+closed.
 
 ---
 
@@ -180,6 +182,93 @@ only coverage of that path.
 **Fix:** give `Value` a string-tensor constructor (`Value::from_strings`, or a
 `from_array` specialisation), move the two string tests onto it, then delete
 `OrtTensor` and the `#[allow(dead_code)]` with it.
+
+---
+
+### BL-015 — `ndarray` 0.15 → 0.17 is a breaking change for downstream, shipped under a patch version
+
+**Status:** OPEN — deliberate, and deliberately not hidden
+**Area:** `onnxruntime/Cargo.toml`, `onnxruntime/src/lib.rs:163`
+**Found:** Plan 2 Task 7 (the dependency pass)
+
+`ndarray` is in this crate's **public API**, not merely an implementation
+detail:
+
+* `pub use ndarray;` re-exports the whole crate (`src/lib.rs:163`);
+* `Value::from_array` takes an `ndarray::ArrayView`;
+* `Value::try_view` returns an `ndarray::ArrayView`;
+* `NdArrayTensor` is implemented for `ndarray::ArrayBase`.
+
+Two different major versions of `ndarray` are two different sets of types to
+rustc. A downstream crate pinned to `ndarray` 0.15 therefore **cannot** pass its
+arrays to this crate after the bump — it gets `expected ArrayView<…>, found
+ArrayView<…>`, the mismatched-crate-version error. That is a breaking change,
+and the crate's version (`0.0.14`) does not communicate it.
+
+The bump was still made: 0.15 is three minor versions behind and holding it back
+would pin every downstream to an old `ndarray` too. What is *not* acceptable is
+letting it pass silently, hence this entry and the note in the manifest.
+
+**Fix:** decide the versioning story before any release — either bump this
+crate's version to signal the break, or document the required `ndarray` version
+in the README's compatibility table.
+
+---
+
+### BL-016 — `model-fetching` is unexercisable: every probed model-zoo URL 404s
+
+**Status:** OPEN — feature left gated off
+**Area:** `onnxruntime/src/download/`, `onnxruntime/tests/integration_tests.rs`
+**Found:** Plan 2 Task 7
+
+The `model-fetching` feature downloads pre-trained models from the ONNX Model
+Zoo. All three URLs probed for this crate return **404**: the zoo reorganised its
+layout and the hard-coded URLs under `src/download/vision/` and
+`src/download/language/` point at paths that no longer exist.
+
+Consequences:
+
+* `tests/integration_tests.rs` is `required-features = ["model-fetching"]`, so it
+  never runs in the default gates — and could not pass if it did.
+* The feature *compiles* (it is checked with
+  `cargo clippy --workspace --all-targets --features onnxruntime/model-fetching`,
+  which exits 0), so the code is not rotting silently; it simply cannot reach
+  its data.
+
+The feature is therefore left **off**, which is also its default. Turning it on
+would trade a working default build for a broken one.
+
+**Fix:** re-derive the URLs from the current model zoo, or replace the
+downloader with a documented "bring your own model file" path and delete the
+`AvailableOnnxModel` tree. The second is probably right: a hard-coded URL table
+inside a library is a maintenance liability that has already failed once.
+
+---
+
+### BL-017 — a missing `Content-Length` panics the downloader
+
+**Status:** OPEN — pre-existing; preserved deliberately through the ureq 2 → 3 port
+**Area:** `onnxruntime/src/download.rs`, `onnxruntime/tests/integration_tests.rs`
+**Found:** Plan 2 Task 7
+
+The downloader reads `Content-Length` and panics if it is absent or
+unparseable. Under ureq 2 that was `assert!(resp.has("Content-Length"))`
+followed by `.unwrap()`; the ureq 3 port keeps the same failure shape with an
+`.expect()`, because `has()` no longer exists.
+
+A server that answers with chunked transfer encoding — which is legal, and which
+`Content-Length` is not required for — takes down the calling process, in a
+function whose signature is `Result<PathBuf>` and which therefore looks like it
+reports its failures.
+
+**Why not fixed here:** it needs a new `OrtDownloadError` variant, which is a
+public-API change, and Task 7's brief scoped the ureq work to a dependency
+bump. Porting an API and changing the error contract in the same commit would
+also make the diff impossible to review as either one.
+
+**Fix:** add `OrtDownloadError::MissingContentLength`, or drop the length check
+entirely and stream the body to disk (the byte-count comparison afterwards is
+the only thing that uses it, and it is not a security control).
 
 ---
 
