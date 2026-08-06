@@ -115,7 +115,10 @@ impl Environment {
                 }
             };
 
-            status_to_result(status).map_err(OrtError::Environment)?;
+            // SAFETY: `status` is the value `CreateEnvWithCustomLogger` just
+            // returned, so it is null or an `OrtStatus` this process owns and has
+            // not released, and it is not used again after ownership transfers here.
+            unsafe { status_to_result(status) }.map_err(OrtError::Environment)?;
 
             debug!(
                 env_ptr = format!("{:?}", env_ptr).as_str(),

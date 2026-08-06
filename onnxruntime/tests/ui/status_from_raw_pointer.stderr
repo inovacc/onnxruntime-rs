@@ -1,0 +1,5 @@
+error[E0433]: cannot find `OrtStatusWrapper` in `error`
+  --> tests/ui/status_from_raw_pointer.rs:17:39
+   |
+17 |     let wrapper = onnxruntime::error::OrtStatusWrapper::from(bogus);
+   |                                       ^^^^^^^^^^^^^^^^ could not find `OrtStatusWrapper` in `error`

@@ -33,6 +33,11 @@ ureq = { version = "2.1", optional = true }
 image = "0.23"
 test-env-log = { version = "0.2", default-features = false, features = ["trace"] }
 tracing-subscriber = "0.2"
+# UB3 (safe code could hand ONNX Runtime an arbitrary pointer) was demonstrated by
+# COMPILE-ACCEPTANCE: a program that should not have been expressible compiled
+# cleanly. No runtime test can prove that hole is closed -- only a compile-fail
+# test proves the API no longer *permits* the construction. See tests/ui.rs.
+trybuild = "1.0"
 ureq = "2.1"
 
 [features]

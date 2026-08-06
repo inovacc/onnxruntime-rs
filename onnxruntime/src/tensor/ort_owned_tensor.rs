@@ -96,7 +96,10 @@ where
 
         let mut is_tensor = 0;
         let status = unsafe { api.IsTensor.unwrap()(self.tensor_ptr, &mut is_tensor) };
-        status_to_result(status).map_err(OrtError::IsTensor)?;
+        // SAFETY: `status` is the value `IsTensor` just returned, so it is null or
+        // an `OrtStatus` this process owns and has not released, and it is not used
+        // again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::IsTensor)?;
         (is_tensor == 1)
             .then(|| ())
             .ok_or(OrtError::IsTensorCheck)?;
@@ -109,7 +112,10 @@ where
         let status = unsafe {
             api.GetTensorMutableData.unwrap()(self.tensor_ptr, output_array_ptr_ptr_void)
         };
-        status_to_result(status).map_err(OrtError::IsTensor)?;
+        // SAFETY: `status` is the value `GetTensorMutableData` just returned, so it
+        // is null or an `OrtStatus` this process owns and has not released, and it
+        // is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::IsTensor)?;
         assert_ne!(output_array_ptr, std::ptr::null_mut());
 
         let array_view = unsafe { ArrayView::from_shape_ptr(self.shape, output_array_ptr) };

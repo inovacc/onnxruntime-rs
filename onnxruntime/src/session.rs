@@ -97,7 +97,11 @@ impl<'a> SessionBuilder<'a> {
         let mut session_options_ptr: *mut sys::OrtSessionOptions = std::ptr::null_mut();
         let status = unsafe { api()?.CreateSessionOptions.unwrap()(&mut session_options_ptr) };
 
-        status_to_result(status).map_err(OrtError::SessionOptions)?;
+        // SAFETY: `status` is the value `CreateSessionOptions` just returned, so it
+        // is null or an `OrtStatus` this process owns and has not released. It is
+        // never dereferenced afterwards -- the `assert_null_pointer` below only
+        // compares the pointer value.
+        unsafe { status_to_result(status) }.map_err(OrtError::SessionOptions)?;
         assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(session_options_ptr, "SessionOptions")?;
 
@@ -117,7 +121,11 @@ impl<'a> SessionBuilder<'a> {
         let num_threads = num_threads as i32;
         let status =
             unsafe { api()?.SetIntraOpNumThreads.unwrap()(self.session_options_ptr, num_threads) };
-        status_to_result(status).map_err(OrtError::SessionOptions)?;
+        // SAFETY: `status` is the value `SetIntraOpNumThreads` just returned, so it
+        // is null or an `OrtStatus` this process owns and has not released. It is
+        // never dereferenced afterwards -- the `assert_null_pointer` below only
+        // compares the pointer value.
+        unsafe { status_to_result(status) }.map_err(OrtError::SessionOptions)?;
         assert_null_pointer(status, "SessionStatus")?;
         Ok(self)
     }
@@ -213,13 +221,21 @@ impl<'a> SessionBuilder<'a> {
                 &mut session_ptr,
             )
         };
-        status_to_result(status).map_err(OrtError::Session)?;
+        // SAFETY: `status` is the value `CreateSession` just returned, so it is null
+        // or an `OrtStatus` this process owns and has not released. It is never
+        // dereferenced afterwards -- the `assert_null_pointer` below only compares
+        // the pointer value.
+        unsafe { status_to_result(status) }.map_err(OrtError::Session)?;
         assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(session_ptr, "Session")?;
 
         let mut allocator_ptr: *mut sys::OrtAllocator = std::ptr::null_mut();
         let status = unsafe { api.GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
-        status_to_result(status).map_err(OrtError::Allocator)?;
+        // SAFETY: `status` is the value `GetAllocatorWithDefaultOptions` just
+        // returned, so it is null or an `OrtStatus` this process owns and has not
+        // released. It is never dereferenced afterwards -- the
+        // `assert_null_pointer` below only compares the pointer value.
+        unsafe { status_to_result(status) }.map_err(OrtError::Allocator)?;
         assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(allocator_ptr, "Allocator")?;
 
@@ -270,13 +286,21 @@ impl<'a> SessionBuilder<'a> {
                 &mut session_ptr,
             )
         };
-        status_to_result(status).map_err(OrtError::Session)?;
+        // SAFETY: `status` is the value `CreateSessionFromArray` just returned, so
+        // it is null or an `OrtStatus` this process owns and has not released. It is
+        // never dereferenced afterwards -- the `assert_null_pointer` below only
+        // compares the pointer value.
+        unsafe { status_to_result(status) }.map_err(OrtError::Session)?;
         assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(session_ptr, "Session")?;
 
         let mut allocator_ptr: *mut sys::OrtAllocator = std::ptr::null_mut();
         let status = unsafe { api.GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
-        status_to_result(status).map_err(OrtError::Allocator)?;
+        // SAFETY: `status` is the value `GetAllocatorWithDefaultOptions` just
+        // returned, so it is null or an `OrtStatus` this process owns and has not
+        // released. It is never dereferenced afterwards -- the
+        // `assert_null_pointer` below only compares the pointer value.
+        unsafe { status_to_result(status) }.map_err(OrtError::Allocator)?;
         assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(allocator_ptr, "Allocator")?;
 
@@ -461,7 +485,10 @@ impl<'a> Session<'a> {
                 output_tensor_extractors_ptrs.as_mut_ptr(),
             )
         };
-        status_to_result(status).map_err(OrtError::Run)?;
+        // SAFETY: `status` is the value `Run` just returned, so it is null or an
+        // `OrtStatus` this process owns and has not released, and it is not used
+        // again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::Run)?;
 
         let memory_info_ref = &self.memory_info;
         let outputs: Result<Vec<OrtOwnedTensor<TOut, ndarray::Dim<ndarray::IxDynImpl>>>> =
@@ -473,7 +500,11 @@ impl<'a> Session<'a> {
                     let status = unsafe {
                         api.GetTensorTypeAndShape.unwrap()(ptr, &mut tensor_info_ptr as _)
                     };
-                    status_to_result(status).map_err(OrtError::GetTensorTypeAndShape)?;
+                    // SAFETY: `status` is the value `GetTensorTypeAndShape` just
+                    // returned, so it is null or an `OrtStatus` this process owns
+                    // and has not released, and it is not used again after
+                    // ownership transfers here.
+                    unsafe { status_to_result(status) }.map_err(OrtError::GetTensorTypeAndShape)?;
                     let dims = unsafe { get_tensor_dimensions(tensor_info_ptr) };
                     unsafe { api.ReleaseTensorTypeAndShapeInfo.unwrap()(tensor_info_ptr) };
                     let dims: Vec<_> = dims?.iter().map(|&n| n as usize).collect();
@@ -602,7 +633,10 @@ unsafe fn get_tensor_dimensions(
     let api = api()?;
     let mut num_dims = 0;
     let status = api.GetDimensionsCount.unwrap()(tensor_info_ptr, &mut num_dims);
-    status_to_result(status).map_err(OrtError::GetDimensionsCount)?;
+    // SAFETY: `status` is the value `GetDimensionsCount` just returned, so it is
+    // null or an `OrtStatus` this process owns and has not released, and it is not
+    // used again after ownership transfers here.
+    unsafe { status_to_result(status) }.map_err(OrtError::GetDimensionsCount)?;
     (num_dims != 0)
         .then(|| ())
         .ok_or(OrtError::InvalidDimensions)?;
@@ -613,7 +647,10 @@ unsafe fn get_tensor_dimensions(
         node_dims.as_mut_ptr(), // FIXME: UB?
         num_dims,
     );
-    status_to_result(status).map_err(OrtError::GetDimensions)?;
+    // SAFETY: `status` is the value `GetDimensions` just returned, so it is null or
+    // an `OrtStatus` this process owns and has not released, and it is not used
+    // again after ownership transfers here.
+    unsafe { status_to_result(status) }.map_err(OrtError::GetDimensions)?;
     Ok(node_dims)
 }
 
@@ -639,7 +676,11 @@ mod dangerous {
     ) -> Result<usize> {
         let mut num_nodes: usize = 0;
         let status = unsafe { f(session_ptr, &mut num_nodes) };
-        status_to_result(status).map_err(OrtError::InOutCount)?;
+        // SAFETY: `status` is the value `f` (a `SessionGet{Input,Output}Count`
+        // vtable member) just returned, so it is null or an `OrtStatus` this process
+        // owns and has not released. It is never dereferenced afterwards -- the
+        // `assert_null_pointer` below only compares the pointer value.
+        unsafe { status_to_result(status) }.map_err(OrtError::InOutCount)?;
         assert_null_pointer(status, "SessionStatus")?;
         (num_nodes != 0).then(|| ()).ok_or_else(|| {
             OrtError::InOutCount(OrtApiError::Msg("No nodes in model".to_owned()))
@@ -679,7 +720,11 @@ mod dangerous {
         let mut name_bytes: *mut i8 = std::ptr::null_mut();
 
         let status = unsafe { f(session_ptr, i, allocator_ptr, &mut name_bytes) };
-        status_to_result(status).map_err(OrtError::InputName)?;
+        // SAFETY: `status` is the value `f` (a `SessionGet{Input,Output}Name` vtable
+        // member) just returned, so it is null or an `OrtStatus` this process owns
+        // and has not released, and it is not used again after ownership transfers
+        // here.
+        unsafe { status_to_result(status) }.map_err(OrtError::InputName)?;
         assert_not_null_pointer(name_bytes, "InputName")?;
 
         // FIXME: Is it safe to keep ownership of the memory?
@@ -734,18 +779,28 @@ mod dangerous {
         let mut typeinfo_ptr: *mut sys::OrtTypeInfo = std::ptr::null_mut();
 
         let status = unsafe { f(session_ptr, i, &mut typeinfo_ptr) };
-        status_to_result(status).map_err(OrtError::GetTypeInfo)?;
+        // SAFETY: `status` is the value `f` (a `SessionGet{Input,Output}TypeInfo`
+        // vtable member) just returned, so it is null or an `OrtStatus` this process
+        // owns and has not released, and it is not used again after ownership
+        // transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::GetTypeInfo)?;
         assert_not_null_pointer(typeinfo_ptr, "TypeInfo")?;
 
         let mut tensor_info_ptr: *const sys::OrtTensorTypeAndShapeInfo = std::ptr::null_mut();
         let status =
             unsafe { api.CastTypeInfoToTensorInfo.unwrap()(typeinfo_ptr, &mut tensor_info_ptr) };
-        status_to_result(status).map_err(OrtError::CastTypeInfoToTensorInfo)?;
+        // SAFETY: `status` is the value `CastTypeInfoToTensorInfo` just returned, so
+        // it is null or an `OrtStatus` this process owns and has not released, and
+        // it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::CastTypeInfoToTensorInfo)?;
         assert_not_null_pointer(tensor_info_ptr, "TensorInfo")?;
 
         let mut type_sys = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
         let status = unsafe { api.GetTensorElementType.unwrap()(tensor_info_ptr, &mut type_sys) };
-        status_to_result(status).map_err(OrtError::TensorElementType)?;
+        // SAFETY: `status` is the value `GetTensorElementType` just returned, so it
+        // is null or an `OrtStatus` this process owns and has not released, and it
+        // is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::TensorElementType)?;
         (type_sys != sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED)
             .then(|| ())
             .ok_or(OrtError::UndefinedTensorElementType)?;

@@ -86,12 +86,19 @@ where
                         tensor_ptr_ptr,
                     )
                 };
-                status_to_result(status).map_err(OrtError::CreateTensorWithData)?;
+                // SAFETY: `status` is the value `CreateTensorWithDataAsOrtValue`
+                // just returned, so it is null or an `OrtStatus` this process owns
+                // and has not released, and it is not used again after ownership
+                // transfers here.
+                unsafe { status_to_result(status) }.map_err(OrtError::CreateTensorWithData)?;
                 assert_not_null_pointer(tensor_ptr, "Tensor")?;
 
                 let mut is_tensor = 0;
                 let status = unsafe { api.IsTensor.unwrap()(tensor_ptr, &mut is_tensor) };
-                status_to_result(status).map_err(OrtError::IsTensor)?;
+                // SAFETY: `status` is the value `IsTensor` just returned, so it is
+                // null or an `OrtStatus` this process owns and has not released, and
+                // it is not used again after ownership transfers here.
+                unsafe { status_to_result(status) }.map_err(OrtError::IsTensor)?;
             }
             ElementType::String => {
                 // create tensor without data -- data is filled in later
@@ -104,7 +111,11 @@ where
                         tensor_ptr_ptr,
                     )
                 };
-                status_to_result(status).map_err(OrtError::CreateTensor)?;
+                // SAFETY: `status` is the value `CreateTensorAsOrtValue` just
+                // returned, so it is null or an `OrtStatus` this process owns and
+                // has not released, and it is not used again after ownership
+                // transfers here.
+                unsafe { status_to_result(status) }.map_err(OrtError::CreateTensor)?;
 
                 // create null-terminated copies of each string, as per `FillStringTensor` docs
                 let null_terminated_copies: Vec<ffi::CString> = array
@@ -130,7 +141,10 @@ where
                         string_pointers.len(),
                     )
                 };
-                status_to_result(status).map_err(OrtError::FillStringTensor)?;
+                // SAFETY: `status` is the value `FillStringTensor` just returned, so
+                // it is null or an `OrtStatus` this process owns and has not
+                // released, and it is not used again after ownership transfers here.
+                unsafe { status_to_result(status) }.map_err(OrtError::FillStringTensor)?;
             }
             // `ElementType` is total over everything the runtime can report, so
             // this arm is reachable in the type system even though no `T` that
@@ -277,7 +291,10 @@ mod tests {
         // this default non-arena allocator doesn't need to be deallocated
         let status =
             unsafe { api().unwrap().GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
-        status_to_result(status).unwrap();
+        // SAFETY: `status` is the value `GetAllocatorWithDefaultOptions` just
+        // returned, so it is null or an `OrtStatus` this process owns and has not
+        // released, and it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.unwrap();
         allocator_ptr
     }
 }

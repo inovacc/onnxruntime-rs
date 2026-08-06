@@ -27,7 +27,10 @@ impl MemoryInfo {
                 &mut memory_info_ptr,
             )
         };
-        status_to_result(status).map_err(OrtError::CreateCpuMemoryInfo)?;
+        // SAFETY: `status` is the value `CreateCpuMemoryInfo` just returned, so it
+        // is null or an `OrtStatus` this process owns and has not released, and
+        // it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::CreateCpuMemoryInfo)?;
         assert_not_null_pointer(memory_info_ptr, "MemoryInfo")?;
 
         Ok(Self {

@@ -1,6 +1,6 @@
 //! Module containing error definitions.
 
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, ptr::NonNull};
 
 use thiserror::Error;
 
@@ -169,6 +169,25 @@ pub enum OrtApiError {
     /// Details as reported by the ONNX C API in case of error cannot be converted to UTF-8
     #[error("Error calling ONNX Runtime C function and failed to convert error message to UTF-8")]
     IntoStringError(std::ffi::IntoStringError),
+    /// An `OrtStatus` the C API returned, carrying both of the things the status
+    /// object holds: the `OrtErrorCode` it was created with, and its message.
+    ///
+    /// The previous conversion read only the message and discarded the code,
+    /// which is the field that distinguishes (for example) `ORT_NO_SUCHFILE`
+    /// from a generic `ORT_FAIL`. Both are read out of the status *before* it is
+    /// released -- see [`Status`].
+    #[error("Error calling ONNX Runtime C function (code {code}): {msg}")]
+    Status {
+        /// Raw `OrtErrorCode` discriminant the status was created with.
+        ///
+        /// Carried as the raw `i32` rather than a Rust enum for the same reason
+        /// [`crate::ElementType`] carries `Unknown`: the C API can define new
+        /// codes, and a value this build has never heard of is data, not an
+        /// invalid discriminant.
+        code: i32,
+        /// The message the status carried, copied before the status was released.
+        msg: String,
+    },
 }
 
 /// Error from downloading pre-trained model from the [ONNX Model Zoo](https://github.com/onnx/models).
@@ -195,14 +214,116 @@ pub enum OrtDownloadError {
     },
 }
 
-/// Wrapper type around a ONNX C API's `OrtStatus` pointer
+/// An owned, non-null `OrtStatus` handed back by the ONNX Runtime C API.
 ///
-/// This wrapper exists to facilitate conversion from C raw pointers to Rust error types
-pub struct OrtStatusWrapper(*const sys::OrtStatus);
+/// # Why this type is private
+///
+/// It replaces `pub struct OrtStatusWrapper(*const sys::OrtStatus)` and its two
+/// public `From` impls. The tuple field was already private, but the
+/// `From<*const OrtStatus>` impl was not, so *entirely safe* user code could
+/// write
+///
+/// ```ignore
+/// let bogus = 0xdead_beef_usize as *const onnxruntime_sys::OrtStatus;
+/// let _: std::result::Result<(), OrtApiError> = OrtStatusWrapper::from(bogus).into();
+/// ```
+///
+/// and the second `From` impl then passed that integer to `GetErrorMessage`,
+/// which dereferences it. `Status` is `pub(crate)` and its only constructor is
+/// an `unsafe fn`, so the pointer can no longer originate in safe code.
+/// `tests/ui/status_from_raw_pointer.rs` is a compile-fail test that pins this:
+/// a runtime test cannot prove a construction is no longer *expressible*.
+///
+/// # Why it owns rather than borrows
+///
+/// Every `OrtStatus` the C API produces must be handed back with
+/// `ReleaseStatus`. The crate had **zero** `ReleaseStatus` call sites across 24
+/// `status_to_result` callers, so every error the runtime ever reported leaked
+/// its status object. [`Drop`] releases it on every path -- success, error, and
+/// unwind alike.
+pub(crate) struct Status(NonNull<sys::OrtStatus>);
 
-impl From<*const sys::OrtStatus> for OrtStatusWrapper {
-    fn from(status: *const sys::OrtStatus) -> Self {
-        OrtStatusWrapper(status)
+impl Status {
+    /// Takes ownership of a status pointer returned by an `OrtApi` function.
+    ///
+    /// `None` means the pointer was null, which is how the C API spells
+    /// *success* -- so `None` is "no error", not "no status".
+    ///
+    /// # Safety
+    ///
+    /// `ptr` must be either null, or a live `OrtStatus` that this process owns
+    /// and has not released -- in practice, the value an `OrtApi` function just
+    /// returned. Ownership transfers to the returned `Status`: the caller must
+    /// not release `ptr` itself, must not call this twice with the same `ptr`,
+    /// and must not dereference `ptr` afterwards.
+    pub(crate) unsafe fn from_raw(ptr: *mut sys::OrtStatus) -> Option<Self> {
+        NonNull::new(ptr).map(Self)
+    }
+
+    /// Consumes the status into the error it describes, then releases it.
+    ///
+    /// Both the error code and the message are read **while the status is still
+    /// alive**, and the message is copied into an owned `String` before `Drop`
+    /// calls `ReleaseStatus`. That order is load-bearing: `GetErrorMessage`
+    /// returns a buffer owned *by the status object*, so reading it after the
+    /// release would be a use-after-free -- one that would keep printing the
+    /// right text most of the time and so would not show up in testing.
+    pub(crate) fn into_api_error(self) -> OrtApiError {
+        // Resolved first so that a load failure returns before anything is read
+        // out of the status. This cannot realistically fail -- holding a
+        // non-null `OrtStatus` implies the library already loaded -- but this
+        // conversion has nowhere to report an `OrtError::Load`, so a load
+        // failure is *reported* as a message rather than panicked on. `self`
+        // still drops on this path, so the status is released either way.
+        let api = match api() {
+            Ok(api) => api,
+            Err(e) => return OrtApiError::Msg(e.to_string()),
+        };
+
+        // SAFETY: `self.0` is the live, unreleased `OrtStatus` that
+        // `Status::from_raw`'s contract promised; nothing has released it,
+        // because only `Drop` does that and `self` is still alive here.
+        // `GetErrorCode` only reads the status.
+        let code = unsafe { api.GetErrorCode.unwrap()(self.0.as_ptr()) }.0;
+
+        // SAFETY: same live-status invariant. `GetErrorMessage` returns a
+        // NUL-terminated buffer owned by the status and valid only until
+        // `ReleaseStatus`, which is why `char_p_to_string` copies it into an
+        // owned `String` here -- before the `Drop` at the end of this function.
+        let raw: *const i8 = unsafe { api.GetErrorMessage.unwrap()(self.0.as_ptr()) };
+
+        match char_p_to_string(raw) {
+            Ok(msg) => OrtApiError::Status { code, msg },
+            // `char_p_to_string` builds exactly one error shape. Matching it
+            // rather than `unreachable!()`-ing keeps a panic out of the error
+            // path if that ever stops being true.
+            Err(OrtError::StringConversion(OrtApiError::IntoStringError(e))) => {
+                OrtApiError::IntoStringError(e)
+            }
+            Err(other) => OrtApiError::Msg(other.to_string()),
+        }
+        // `self` drops here: `ReleaseStatus`.
+    }
+}
+
+impl Drop for Status {
+    fn drop(&mut self) {
+        // A `Status` can only exist if the library already loaded, so `api()`
+        // succeeding is the normal case. If it somehow does not, there is no
+        // vtable to reach `ReleaseStatus` through, and leaking this one object
+        // beats panicking in a destructor. Same reasoning for the `if let` on
+        // the vtable slot instead of the `unwrap()` used elsewhere.
+        if let Ok(api) = api() {
+            if let Some(release) = api.ReleaseStatus {
+                // SAFETY: `self.0` is the live `OrtStatus` `Status::from_raw`'s
+                // contract promised and nothing else can have released it --
+                // ownership transferred to this `Status`, which is not `Clone`,
+                // and `drop` runs exactly once. So this releases it exactly
+                // once. Nothing reads the status after this point:
+                // `into_api_error` copies the message out first.
+                unsafe { release(self.0.as_ptr()) };
+            }
+        }
     }
 }
 
@@ -218,37 +339,89 @@ pub(crate) fn assert_not_null_pointer<T>(ptr: *const T, name: &str) -> Result<()
         .ok_or_else(|| OrtError::PointerShouldBeNull(name.to_owned()))
 }
 
-impl From<OrtStatusWrapper> for std::result::Result<(), OrtApiError> {
-    fn from(status: OrtStatusWrapper) -> Self {
-        if status.0.is_null() {
-            Ok(())
-        } else {
-            // This conversion cannot return an `OrtError`, so a load failure is
-            // reported as a message rather than as `OrtError::Load`. Holding a
-            // non-null `OrtStatus` implies the library already loaded, so this
-            // arm is unreachable in practice; it exists so that a load failure
-            // is still *reported* instead of panicked on.
-            let api = match api() {
-                Ok(api) => api,
-                Err(e) => return Err(OrtApiError::Msg(e.to_string())),
-            };
-            let raw: *const i8 = unsafe { api.GetErrorMessage.unwrap()(status.0) };
-            match char_p_to_string(raw) {
-                Ok(msg) => Err(OrtApiError::Msg(msg)),
-                Err(err) => match err {
-                    OrtError::StringConversion(OrtApiError::IntoStringError(e)) => {
-                        Err(OrtApiError::IntoStringError(e))
-                    }
-                    _ => unreachable!(),
-                },
-            }
-        }
+/// Turns the `OrtStatus` an `OrtApi` function returned into a `Result`, and
+/// releases the status either way.
+///
+/// This is the single funnel every C API return value in this crate passes
+/// through, which is what makes "`ReleaseStatus` on every path" a property of
+/// one function rather than of 24 call sites.
+///
+/// # Safety
+///
+/// `status` must be null, or the `OrtStatus` an `OrtApi` function just returned:
+/// owned by this process and not yet released. Ownership transfers -- the status
+/// is released before this function returns, on both the `Ok` and the `Err`
+/// path -- so the caller must not release it, must not pass the same pointer
+/// twice, and must not dereference it afterwards.
+pub(crate) unsafe fn status_to_result(
+    status: *mut sys::OrtStatus,
+) -> std::result::Result<(), OrtApiError> {
+    // SAFETY: forwarded verbatim from this function's own contract, which is
+    // `Status::from_raw`'s contract.
+    match unsafe { Status::from_raw(status) } {
+        // Null: the C API's spelling of success. Nothing to release.
+        None => Ok(()),
+        // Non-null: read code + message, then `Status`'s `Drop` releases it.
+        Some(status) => Err(status.into_api_error()),
     }
 }
 
-pub(crate) fn status_to_result(
-    status: *const sys::OrtStatus,
-) -> std::result::Result<(), OrtApiError> {
-    let status_wrapper: OrtStatusWrapper = status.into();
-    status_wrapper.into()
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    /// Round-trips a status the runtime itself created: `CreateStatus` with a
+    /// known code and message, in through [`Status`], back out as an
+    /// [`OrtApiError`] -- and released by [`Drop`] on the way.
+    ///
+    /// This is the ordering test. `GetErrorMessage` hands back a buffer owned by
+    /// the status object and valid only until `ReleaseStatus`, so an
+    /// `into_api_error` that released first would be reading freed memory --
+    /// precisely the bug that keeps printing the right text on a quiet run.
+    /// Comparing against the exact string that went in is what makes a reused
+    /// allocation fail loudly instead of passing by luck.
+    #[test]
+    fn a_status_round_trips_its_code_and_message_and_is_released() {
+        let api = api().expect("the tests need a loadable ONNX Runtime; see .cargo/config.toml");
+        let sent = "task-4 status round trip";
+        let msg = std::ffi::CString::new(sent).unwrap();
+
+        // SAFETY: `CreateStatus` copies the message ("Its contents will be
+        // copied" -- onnxruntime_c_api.h) and returns a fresh `OrtStatus` this
+        // process owns and has not released, which is exactly what
+        // `Status::from_raw` requires. `msg` outlives the call.
+        let raw = unsafe {
+            api.CreateStatus.unwrap()(sys::OrtErrorCode::ORT_INVALID_ARGUMENT, msg.as_ptr())
+        };
+
+        // SAFETY: `raw` is the pointer `CreateStatus` just returned; ownership
+        // moves into this `Status` and nothing else releases it, so the `Drop`
+        // that runs when `into_api_error` returns releases it exactly once.
+        let status = unsafe { Status::from_raw(raw) }.expect("CreateStatus returned null");
+
+        match status.into_api_error() {
+            OrtApiError::Status { code, msg } => {
+                assert_eq!(
+                    code,
+                    sys::OrtErrorCode::ORT_INVALID_ARGUMENT.0,
+                    "the error code must be read out of the status, not invented"
+                );
+                assert_eq!(
+                    msg, sent,
+                    "the message must be copied while the status is still alive"
+                );
+            }
+            // Not a single-literal `panic!` with an inline capture: on this
+            // crate's edition that would print the braces instead of the value.
+            other => panic!("expected OrtApiError::Status, got {:?}", other),
+        }
+    }
+
+    /// Null is how the C API spells success. It must stay `Ok`, and must not
+    /// become a `Status` whose `Drop` would hand null to `ReleaseStatus`.
+    #[test]
+    fn a_null_status_is_success() {
+        // SAFETY: null is explicitly permitted by `status_to_result`'s contract.
+        assert!(unsafe { status_to_result(std::ptr::null_mut()) }.is_ok());
+    }
 }
