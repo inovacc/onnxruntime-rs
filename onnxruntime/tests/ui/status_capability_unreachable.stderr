@@ -1,0 +1,36 @@
+error[E0603]: struct `Status` is private
+  --> tests/ui/status_capability_unreachable.rs:38:40
+   |
+38 |     let _wrapped = onnxruntime::error::Status::from_raw(bogus);
+   |                                        ^^^^^^ private struct
+   |
+note: the struct `Status` is defined here
+  --> src/error.rs
+   |
+   | pub(crate) struct Status(NonNull<sys::OrtStatus>);
+   | ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error[E0603]: function `status_to_result` is private
+  --> tests/ui/status_capability_unreachable.rs:42:39
+   |
+42 |     let _routed = onnxruntime::error::status_to_result(bogus);
+   |                                       ^^^^^^^^^^^^^^^^ private function
+   |
+note: the function `status_to_result` is defined here
+  --> src/error.rs
+   |
+   | / pub(crate) unsafe fn status_to_result(
+   | |     status: *mut sys::OrtStatus,
+   | | ) -> std::result::Result<(), OrtApiError> {
+   | |_________________________________________^
+
+error[E0624]: associated function `from_raw` is private
+  --> tests/ui/status_capability_unreachable.rs:38:48
+   |
+38 |     let _wrapped = onnxruntime::error::Status::from_raw(bogus);
+   |                                                ^^^^^^^^ private associated function
+   |
+  ::: src/error.rs
+   |
+   |     pub(crate) unsafe fn from_raw(ptr: *mut sys::OrtStatus) -> Option<Self> {
+   |     ----------------------------------------------------------------------- private associated function defined here
