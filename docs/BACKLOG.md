@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:012 (RFC 3339) 2026-08-06T21:43:55Z -->
+<!-- rev:013 (RFC 3339) 2026-08-06T22:15:00Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -223,8 +223,8 @@ reasoning — and was deleted in that commit rather than added to this backlog.
 
 ### BL-014 — `OrtTensor` survives only for string tensors, which `Value` cannot build
 
-**Status:** OPEN — transitional type kept on purpose
-**Area:** `onnxruntime/src/tensor/ort_tensor.rs`, `onnxruntime/src/value.rs`
+**Status:** RESOLVED in `6099096` — `Value` builds and reads string tensors; `OrtTensor` deleted
+**Area:** `onnxruntime/src/value.rs` (`onnxruntime/src/tensor/ort_tensor.rs`, deleted)
 **Found:** Plan 2 Task 6
 
 Task 6 deleted `OrtOwnedTensor` (the output half of the old tensor pair) because
@@ -242,6 +242,86 @@ only coverage of that path.
 **Fix:** give `Value` a string-tensor constructor (`Value::from_strings`, or a
 `from_array` specialisation), move the two string tests onto it, then delete
 `OrtTensor` and the `#[allow(dead_code)]` with it.
+
+### Resolution — `Value::from_strings` / `Value::try_strings`, and the type is gone
+
+**The purpose ended, so the type went with it.** `Value` now covers both
+directions:
+
+* `Value::from_strings(&[S], shape)` — `CreateTensorAsOrtValue` +
+  `FillStringTensor` (`bindings.rs:1954`, `:1990`).
+* `Value::try_strings() -> Vec<String>` — `GetStringTensorDataLength` +
+  `GetStringTensorContent` (`bindings.rs:1998`, `:2002`).
+
+**How a string `Value` fits the ownership model.** `Value` was built around a
+Rust buffer the runtime *borrows* (`CreateTensorWithDataAsOrtValue`, "`ReleaseValue`
+won't release `p_data`"), which is what `_buffer: Some(..)` records. A string
+tensor has no such buffer: `CreateTensorAsOrtValue` asks the runtime's allocator
+for the storage and `FillStringTensor` **copies** into it. So a string `Value`
+carries `_buffer: None` — structurally identical to an inference output, and true
+for the same reason: the bytes are the runtime's.
+
+That is not a special case bolted on; it is the model answering the question
+correctly on its own. Both rules that consult `owns_its_buffer()` —
+`try_view_mut` (`OrtError::RuntimeOwnedBuffer`) and `Session::run_into`
+(`OrtError::RuntimeOwnedOutputBuffer`) — refuse a string tensor without either
+having been extended to name strings, and neither precondition was relaxed
+(T2-03, T2-04, ISS-006 untouched).
+
+**The soundness property is unchanged.** `try_view::<T>()` still returns
+`Err(UnsupportedElementType(String))` for a string tensor, for every `T` —
+`GetTensorMutableData` documents string tensors as unsupported and does *not*
+enforce it (the guard is commented out in the runtime), so it would hand back a
+`std::string[]`. `try_strings` returns **owned** `String`s precisely because a
+view into that has no sound Rust spelling; `GetStringTensorContent` copies, which
+is what the C API itself offers. `TensorElement` gained no string impl and must
+not.
+
+**Reading is offset arithmetic, which is why the fixture is what it is.**
+`GetStringTensorContent` concatenates every string into one buffer with no
+separators and no NUL terminators, reporting each one's *start* offset — the
+header's own example is `{ "This" "is" "a" "test" }` → `"Thisisatest"` with
+offsets `{ 0, 4, 6, 7 }`, "the length of the last string is just
+`s_len - offsets[last]`". So the round-trip test carries `"héllo"`, `""`,
+`"日本語"`, `"x"`, `"  padded  "`, `"🦀"` and asserts the runtime's own byte
+count (30) rather than only what came back: an empty string exists in the result
+*only* as two equal offsets, and a non-ASCII one contributes its UTF-8 byte
+length, not its character count (which would be 20).
+
+**Falsified by mutation**, each run with the source mtime stamped forward so no
+cached build could answer:
+
+| mutation | result |
+|---|---|
+| drop the per-element end offset (`end = total`) | 5 red, exit 101 — `["héllo日本語x  padded  🦀", "日本語x…", …]` |
+| treat a zero-length run as no element (`if end == start { continue }`) | 5 red, exit 101 — the empty element vanishes in every position |
+| write one byte per `char` instead of UTF-8 | 3 red, exit 101 — runtime reports 20 bytes where 30 are expected |
+
+Evidence: `.scripts/04-J_falsify_m1_offsets.out.txt`,
+`.scripts/05-J_falsify_m2_empty.out.txt`,
+`.scripts/06-J_falsify_m3_nonascii.out.txt`.
+
+**Blast radius.** `onnxruntime::tensor::OrtTensor` and the `tensor::ort_tensor`
+module left the public API, so the commit is marked `!`. Nothing in the crate
+referenced them — `git grep` finds no live use outside the deleted file itself,
+`docs/`, and `third_party/` — and the crate is `publish = false`, so no released
+version ever exposed the type. Four `OrtError` variants were added to the
+`#[non_exhaustive]` enum: `GetStringTensorDataLength`, `GetStringTensorContent`,
+`StringTensorOffsets`, `StringTensorNotUtf8`.
+
+The rank-3 coverage the deleted `OrtTensor` tests carried was not dropped with
+them: `from_array_builds_a_rank_three_tensor` and
+`from_strings_builds_a_multidimensional_string_tensor` replace it. Gate moved
+from 205 passed / 12 ignored to **211 passed / 12 ignored** (−6 `OrtTensor`
+tests, +10 unit tests, +2 doctests), all 12 ignored still passing under
+`--ignored`.
+
+**One thing deliberately left standing.** The public trait
+`TypeToTensorElementDataType` (and `Utf8Data` under it) was `OrtTensor`'s
+element-type mapping and now has no in-crate consumer either — only its own unit
+tests in `lib.rs`. It is `pub`, so nothing warns about it, and retiring a second
+public trait is a separate decision from this one. Recorded here rather than
+folded in silently; see **BL-023**.
 
 ---
 
@@ -713,6 +793,40 @@ use-after-free.
 
 These are decisions, not defects. They are written down so the next reviewer to
 notice one lands on the decision instead of re-opening it.
+
+---
+
+### BL-023 — `TypeToTensorElementDataType` outlived its only consumer, exactly as `OrtTensor` did
+
+**Status:** OPEN — public, so nothing warns; a separate decision from BL-014
+**Area:** `onnxruntime/src/lib.rs` (`TypeToTensorElementDataType`, `Utf8Data`)
+**Found:** BL-014 (`6099096`)
+
+`TypeToTensorElementDataType` is the *wider* of the crate's two element-type
+mappings: unlike the `unsafe trait TensorElement` it also covers Rust's string
+types, and its `try_utf8_bytes` exists so that a `String`/`&str` element could be
+handed to `FillStringTensor`. It had exactly one consumer — `OrtTensor` — and
+BL-014 deleted that.
+
+What is left is the same situation BL-014 described one type earlier: a public
+item kept alive by nothing but its own unit tests
+(`element_type_tests`, `float16_tests` in `lib.rs`). It differs from `OrtTensor`
+in one way that matters — it is `pub` and carries no `#[allow(dead_code)]`, so
+the compiler is silent about it and there is no warning nagging anyone to act.
+
+It is **not** deleted here on purpose. `Value::from_strings` does not use it:
+strings arrive as `&[S] where S: AsRef<str>`, which is a stronger and simpler
+bound than "a type that might be able to yield UTF-8 bytes", and the ONNX type is
+`ElementType::String` by construction rather than by asking a trait. So the trait
+is now a mapping with no mapper. Removing it is a second public-API break and
+deserves its own decision rather than being folded into BL-014's.
+
+**Fix (when taken):** delete `TypeToTensorElementDataType`, `Utf8Data` and their
+impls, keeping `TensorElement` as the single element-type mapping; move whatever
+of `element_type_tests` still asserts something about `ElementType` onto
+`TensorElement`. Mark the commit `!`.
+
+---
 
 ### BL-006 — `links = "onnxruntime"` names a native library the crate no longer links
 
