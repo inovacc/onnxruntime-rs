@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:009 (RFC 3339) 2026-08-06T20:41:38Z -->
+<!-- rev:010 (RFC 3339) 2026-08-06T20:45:03Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -279,28 +279,50 @@ inside a library is a maintenance liability that has already failed once.
 
 ### BL-017 — a missing `Content-Length` panics the downloader
 
-**Status:** OPEN — pre-existing; preserved deliberately through the ureq 2 → 3 port
+**Status:** RESOLVED — returns `OrtDownloadError::ContentLengthError` instead of panicking
 **Area:** `onnxruntime/src/download.rs`, `onnxruntime/tests/integration_tests.rs`
 **Found:** Plan 2 Task 7
+**Closed:** header parsing extracted to `parse_content_length` and unit-tested; see below
 
-The downloader reads `Content-Length` and panics if it is absent or
+The downloader read `Content-Length` and panicked if it was absent or
 unparseable. Under ureq 2 that was `assert!(resp.has("Content-Length"))`
-followed by `.unwrap()`; the ureq 3 port keeps the same failure shape with an
+followed by `.unwrap()`; the ureq 3 port kept the same failure shape with an
 `.expect()`, because `has()` no longer exists.
 
 A server that answers with chunked transfer encoding — which is legal, and which
-`Content-Length` is not required for — takes down the calling process, in a
-function whose signature is `Result<PathBuf>` and which therefore looks like it
-reports its failures.
+`Content-Length` is not required for — took down the calling process, in a
+function whose signature is `Result<PathBuf>` and which therefore looked like it
+reported its failures.
 
-**Why not fixed here:** it needs a new `OrtDownloadError` variant, which is a
-public-API change, and Task 7's brief scoped the ureq work to a dependency
-bump. Porting an API and changing the error contract in the same commit would
-also make the diff impossible to review as either one.
+**How it was fixed:** the header lookup/parse was extracted out of
+`AvailableOnnxModel::download_to` into a standalone
+`fn parse_content_length(&ureq::http::HeaderMap) -> Result<usize, OrtDownloadError>`,
+which returns `OrtDownloadError::ContentLengthError` — an existing variant the
+crate already declared for exactly this purpose but never constructed — instead
+of calling `.expect(...)`. No new error mechanism was invented; the crate's own
+context-carrying error enum was used as-is. `download_to` now does
+`let len = parse_content_length(resp.headers())?;`.
 
-**Fix:** add `OrtDownloadError::MissingContentLength`, or drop the length check
-entirely and stream the body to disk (the byte-count comparison afterwards is
-the only thing that uses it, and it is not a security control).
+**Falsification:** four unit tests in `onnxruntime::download::tests`
+(`cfg(all(test, feature = "model-fetching"))`, since the header type comes from
+`ureq`, which is only present under that feature) build a fake `ureq::http::HeaderMap`
+directly — no network server — covering: header absent, header present but not
+a number, header present but negative (`"-1"`, which looks numeric but does not
+parse as `usize`), and header present and well-formed. Before asserting the
+fix, the extraction was temporarily reverted in place to the old `.expect(...)`
+panic shape and the three negative-case tests were confirmed to **panic**
+(`thread '...' panicked at onnxruntime\src\download.rs:74:10: the model-zoo
+response must carry a parseable Content-Length`), proving the tests actually
+catch the regression rather than passing vacuously. The extraction was then
+restored and the same four tests re-run green.
+
+Per `docs/BACKLOG.md` BL-016, `model-fetching` cannot be exercised end to end
+(every model-zoo URL 404s) and is off by default, so this fix and its tests do
+not run in the default `cargo test --workspace` gate. They were built and run
+with `cargo test -p onnxruntime --features model-fetching --lib download::tests`,
+and `cargo check`/`cargo clippy --workspace --all-targets --features
+onnxruntime/model-fetching` both exit `0` with no new warnings, confirming the
+feature-gated code compiles cleanly.
 
 ---
 

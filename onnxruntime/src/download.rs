@@ -53,6 +53,24 @@ impl ModelUrl for AvailableOnnxModel {
     }
 }
 
+/// Read and parse the `Content-Length` header out of a downloaded response.
+///
+/// `Content-Length` is not guaranteed: a server answering with chunked
+/// transfer encoding is not required to send it, and a legal HTTP response
+/// can omit or malform it. Extracted from [`AvailableOnnxModel::download_to`]
+/// so the missing/unparseable-header path is unit-testable without a network
+/// server (docs/BACKLOG.md BL-017).
+#[cfg(feature = "model-fetching")]
+fn parse_content_length(
+    headers: &ureq::http::HeaderMap,
+) -> std::result::Result<usize, OrtDownloadError> {
+    headers
+        .get(ureq::http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .ok_or(OrtDownloadError::ContentLengthError)
+}
+
 impl AvailableOnnxModel {
     #[cfg(feature = "model-fetching")]
     #[tracing::instrument]
@@ -94,18 +112,15 @@ impl AvailableOnnxModel {
             // the `http` crate's `HeaderMap` (case-insensitive lookup) rather
             // than from ureq's own `has`/`header` pair.
             //
-            // The failure shape is preserved deliberately: ureq 2's
-            // `assert!(resp.has("Content-Length"))` followed by `.unwrap()`
-            // also panicked on a missing or unparseable header. Turning that
-            // into an `Err` is the right change but it is an API change, so it
-            // is recorded (docs/BACKLOG.md BL-017) rather than smuggled into a
-            // dependency port.
-            let len = resp
-                .headers()
-                .get(ureq::http::header::CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|s| s.parse::<usize>().ok())
-                .expect("the model-zoo response must carry a parseable Content-Length");
+            // ureq 2's `assert!(resp.has("Content-Length"))` followed by
+            // `.unwrap()` panicked on a missing or unparseable header; the
+            // ureq 3 port initially kept that failure shape with `.expect()`
+            // (docs/BACKLOG.md BL-017). A server answering with chunked
+            // transfer encoding is not required to send `Content-Length` at
+            // all, so a missing header is network-shaped input the server
+            // controls, not a programming error -- it is reported through
+            // `OrtDownloadError::ContentLengthError` instead of panicking.
+            let len = parse_content_length(resp.headers())?;
             info!(len, "Downloading {} bytes...", len);
 
             // The body is a separate value in ureq 3; taking it by value gives
@@ -129,5 +144,65 @@ impl AvailableOnnxModel {
                 .into())
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "model-fetching"))]
+mod tests {
+    use super::*;
+
+    // BL-017 falsification: a fake `HeaderMap` stands in for the network
+    // response so the missing/unparseable-header path is exercised without a
+    // server. Before the fix, the equivalent inline code
+    // (`.expect("the model-zoo response must carry a parseable
+    // Content-Length")`) panicked on exactly this input instead of returning
+    // this error.
+
+    #[test]
+    fn a_response_with_no_content_length_header_is_an_error_not_a_panic() {
+        let headers = ureq::http::HeaderMap::new();
+
+        let result = parse_content_length(&headers);
+
+        assert!(matches!(result, Err(OrtDownloadError::ContentLengthError)));
+    }
+
+    #[test]
+    fn a_content_length_header_that_does_not_parse_as_a_number_is_an_error_not_a_panic() {
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert(
+            ureq::http::header::CONTENT_LENGTH,
+            ureq::http::HeaderValue::from_static("not-a-number"),
+        );
+
+        let result = parse_content_length(&headers);
+
+        assert!(matches!(result, Err(OrtDownloadError::ContentLengthError)));
+    }
+
+    #[test]
+    fn a_negative_content_length_header_is_an_error_not_a_panic() {
+        // usize::parse rejects a leading '-'; this is the "unparseable" case
+        // arriving via a value that looks numeric at a glance.
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert(
+            ureq::http::header::CONTENT_LENGTH,
+            ureq::http::HeaderValue::from_static("-1"),
+        );
+
+        let result = parse_content_length(&headers);
+
+        assert!(matches!(result, Err(OrtDownloadError::ContentLengthError)));
+    }
+
+    #[test]
+    fn a_well_formed_content_length_header_parses_to_its_value() {
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert(
+            ureq::http::header::CONTENT_LENGTH,
+            ureq::http::HeaderValue::from_static("12345"),
+        );
+
+        assert_eq!(parse_content_length(&headers).unwrap(), 12345);
     }
 }
