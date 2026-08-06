@@ -1,6 +1,6 @@
 # Test fixtures
 
-<!-- rev:001 (RFC 3339) 2026-08-06T05:19:56Z -->
+<!-- rev:002 (RFC 3339) 2026-08-06T07:52:11Z -->
 
 Everything here is **vendored, not referenced**. The default build of this
 workspace does not need the `third_party/onnxruntime` submodule (Plan 1 made it
@@ -22,6 +22,7 @@ Upstream: <https://github.com/microsoft/onnxruntime>, pinned by the submodule at
 | `test_voice_commands/model.onnx` | `onnxruntime/test/testdata/ort_minimal_e2e_test_data/test_voice_commands/model.onnx` | 11,605 | `04C28A31E87D4907` |
 | `test_voice_commands/test_data_set_0/input_0.pb` | …`/test_voice_commands/test_data_set_0/input_0.pb` | 41 | `24BF01B4D0D5450E` |
 | `test_voice_commands/test_data_set_0/output_0.pb` | …`/test_voice_commands/test_data_set_0/output_0.pb` | 121 | `4D99993B6616C512` |
+| `abs_0d_input.onnx` | `onnxruntime/test/testdata/abs_0d_input.onnx` | 189 | `6BA6EB1E7E14E9BF` |
 
 `mnist_5.jpg`, `mushroom.png` and `upsample.onnx` predate this work and belong
 to `tests/integration_tests.rs`; they are not covered by the table above.
@@ -89,3 +90,20 @@ them.
 Filenames inside a `test_data_set_*` directory are **not** uniform upstream
 (`input_0.pb` here, `test_data_0_input.pb` under `squeezenet/`), so the test
 globs the directory and classifies by substring instead of templating a name.
+
+### `abs_0d_input.onnx` — the rank-0 regression fixture
+
+A single `Abs` node, `absInput_1` `FLOAT` scalar → `absOutput_0` `FLOAT` scalar.
+Both are **rank 0**: no dimensions at all, not one dimension of extent 1.
+
+It exists here because `Session` used to reject rank 0. `get_tensor_dimensions`
+failed with `OrtError::InvalidDimensions` for `num_dims == 0`, and that function
+runs for every input and every output of every model at load time — so any model
+declaring a scalar failed the whole `with_model_from_file` call, while
+`Value`'s own rank-0 handling was correct and tested. `tests/rank0.rs` pins the
+session-level half, which no unit test could reach: the rejection lived on the
+path from `SessionGet{Input,Output}TypeInfo`, so proving it needed a real model.
+
+Chosen from upstream's 874 test models by scanning for a `TensorShapeProto` with
+zero `dim` entries; it is the smallest such model that is also a plain
+single-op inference graph.

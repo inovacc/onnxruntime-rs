@@ -147,12 +147,23 @@ impl<'a> SessionBuilder<'a> {
         // SAFETY: `self.session_options_ptr` is the live `OrtSessionOptions`
         // this builder owns; only `Drop` releases it, and `self` is owned by
         // this call. The level is a C enumerator passed by value.
-        unsafe {
+        let status = unsafe {
             api.SetSessionGraphOptimizationLevel.unwrap()(
                 self.session_options_ptr,
                 opt_level.into(),
             )
         };
+        // `SetSessionGraphOptimizationLevel` is `ORT_API2_STATUS`
+        // (onnxruntime_c_api.h:1581-1582), so it returns an `OrtStatusPtr` like
+        // every other fallible entry point. This call site used to drop that
+        // value on the floor: a failure leaked the status object *and* was
+        // reported to the caller as `Ok`. Routed through the same funnel as
+        // `with_number_threads` immediately above.
+        //
+        // SAFETY: `status` is the value `SetSessionGraphOptimizationLevel` just
+        // returned, so it is null or an `OrtStatus` this process owns and has not
+        // released, and it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::SessionOptions)?;
         Ok(self)
     }
 
@@ -378,18 +389,22 @@ pub struct Session<'a> {
 //  * `env: &Environment` -- `Environment` is `Arc<Mutex<..>>` over a `String` and
 //    an `AtomicPtr`, so it is already `Send + Sync`; a shared reference to it is
 //    therefore `Send` on its own merits and is not what blocks the auto trait.
-//  * `session_ptr`, `allocator_ptr`, `memory_info.ptr` -- raw pointers, which is
-//    what makes the auto trait unavailable. They are opaque ORT handles. The
-//    allocator is the process-wide default one (`GetAllocatorWithDefaultOptions`,
-//    which is documented as returning the same instance to every caller and must
-//    not be freed), and `OrtMemoryInfo` is an immutable description that
-//    `CreateTensorWithDataAsOrtValue` copies out of. None of the three is
-//    documented as bound to the thread that produced it, and ORT's own usage
-//    model is to build a session once and reuse it -- with the runtime, not the
-//    caller, deciding which of its threads execute the graph
-//    ("Multiple threads might be used to run the model based on the options in
-//    the ::OrtSession" -- onnxruntime_c_api.h:1408).
+//  * `session_ptr`, `allocator_ptr` -- raw pointers, and the only reason the auto
+//    trait is unavailable. They are opaque ORT handles. `session_ptr` is the
+//    `OrtSession` this type owns; `allocator_ptr` is the process-wide default
+//    allocator (`GetAllocatorWithDefaultOptions`, documented as returning the
+//    same instance to every caller and as one that must not be freed), so it is
+//    not even per-session state. Neither is documented as bound to the thread
+//    that produced it, and ORT's own usage model is to build a session once and
+//    reuse it -- with the runtime, not the caller, deciding which of its threads
+//    execute the graph ("Multiple threads might be used to run the model based on
+//    the options in the ::OrtSession" -- onnxruntime_c_api.h:1408).
 //  * `inputs`, `outputs` -- plain `Vec<String>`-shaped data.
+//
+// (A third pointer used to be listed here, `memory_info.ptr`. Task 6 deleted the
+// field -- `Value` builds its own `MemoryInfo`, see the note on the struct above
+// -- so the justification no longer reasons about it. The two pointers left are
+// the whole set.)
 //
 // `Sync` is NOT implemented, and that omission is the load-bearing half. `Sync`
 // would mean two threads may call `run(&self)` at the same time. The C API does
@@ -487,8 +502,30 @@ impl<'a> Session<'a> {
     /// `Run` does not mutate the session from Rust's point of view: it reads a
     /// graph that was fixed at load time and writes only into the output array
     /// this call owns. The previous `&mut self` was not describing that -- it was
-    /// forbidding things, including sharing one session behind an `Arc` or even
-    /// holding a `&Session` while running.
+    /// forbidding things.
+    ///
+    /// What it forbade is *shared borrowing*, not multithreading. An earlier
+    /// draft of this note said `&mut self` prevented "sharing one session behind
+    /// an `Arc`"; that was wrong, and wrong in a way worth recording. `Session`
+    /// is deliberately `!Sync` (see the `unsafe impl Send` above), and
+    /// `Arc<T>` is `Send`/`Sync` only when `T: Send + Sync` -- so
+    /// `Arc<Session>` is neither, and cannot cross a thread however this method
+    /// is spelled. `&self` buys nothing there.
+    ///
+    /// What it does buy is second borrows of the session *within* one thread,
+    /// which `&mut self` made inexpressible. The clearest case is the example
+    /// below: `session.run([(session.inputs[0].name.as_str(), &input)])` borrows
+    /// `session` twice in a single expression, and under `&mut self` that is a
+    /// borrow-check error rather than the obvious way to name an input. The same
+    /// applies to holding a `&Session` in a struct, a closure or an `Rc` and
+    /// inferring through it.
+    ///
+    /// The cross-thread shape that `&self` makes *reachable later* is
+    /// `thread::scope` with a `&Session` retained by the scope and shared with
+    /// the spawned threads. That still needs `Sync`, which this type does not
+    /// claim, so it does not work today -- but it is now a question of adding an
+    /// auto trait (backwards compatible) rather than of changing this
+    /// signature (not).
     ///
     /// # Heterogeneous by construction
     ///
@@ -759,6 +796,9 @@ impl Drop for OutputSlots {
 
 /// Reads a tensor's shape out of an `OrtTensorTypeAndShapeInfo`.
 ///
+/// A rank-0 tensor (a scalar) yields an empty `Vec`, which is the correct answer
+/// and not an error -- see the comment on the `num_dims == 0` branch below.
+///
 /// # Safety
 ///
 /// `tensor_info_ptr` must be a live `OrtTensorTypeAndShapeInfo` that this
@@ -778,25 +818,37 @@ unsafe fn get_tensor_dimensions(
     // null or an `OrtStatus` this process owns and has not released, and it is not
     // used again after ownership transfers here.
     unsafe { status_to_result(status) }.map_err(OrtError::GetDimensionsCount)?;
-    (num_dims != 0)
-        .then(|| ())
-        .ok_or(OrtError::InvalidDimensions)?;
 
-    let mut node_dims: Vec<i64> = vec![0; num_dims as usize];
-    // SAFETY: `tensor_info_ptr` is live, per this function's contract.
-    // `GetDimensions` writes `dim_values_length` `i64`s into `dim_values`
-    // (onnxruntime_c_api.h, `GetDimensions(info, dim_values, dim_values_length)`),
-    // and the two arguments here describe one and the same allocation: the
-    // `vec![0; num_dims]` immediately above has exactly `num_dims` elements, and
-    // `num_dims` is the length passed. That is what the removed `FIXME: UB?` was
-    // asking about -- the write is in bounds because the count handed to C is
-    // the count that was allocated, not an independently derived number.
-    let status =
-        unsafe { api.GetDimensions.unwrap()(tensor_info_ptr, node_dims.as_mut_ptr(), num_dims) };
-    // SAFETY: `status` is the value `GetDimensions` just returned, so it is null or
-    // an `OrtStatus` this process owns and has not released, and it is not used
-    // again after ownership transfers here.
-    unsafe { status_to_result(status) }.map_err(OrtError::GetDimensions)?;
+    // A rank-0 tensor (a scalar) is legal ONNX and has no dimensions at all.
+    //
+    // This used to be `(num_dims != 0).then(|| ()).ok_or(InvalidDimensions)?`,
+    // which failed **the whole session** at `with_model_from_file` for any model
+    // declaring a scalar input or output -- while `TensorTypeAndShape::dimensions`
+    // (value.rs) had always handled `num_dims == 0` deliberately and has a
+    // passing test for it. The two halves of the crate disagreed about the same
+    // ONNX concept; this is the half that was wrong, so it was corrected rather
+    // than documented.
+    //
+    // `GetDimensions` is simply not called for rank 0, so the empty `Vec`'s
+    // dangling pointer never reaches C -- the same shape as value.rs's version.
+    let mut node_dims: Vec<i64> = vec![0; num_dims];
+    if num_dims != 0 {
+        // SAFETY: `tensor_info_ptr` is live, per this function's contract.
+        // `GetDimensions` writes `dim_values_length` `i64`s into `dim_values`
+        // (onnxruntime_c_api.h, `GetDimensions(info, dim_values, dim_values_length)`),
+        // and the two arguments here describe one and the same allocation: the
+        // `vec![0; num_dims]` immediately above has exactly `num_dims` elements, and
+        // `num_dims` is the length passed. That is what the removed `FIXME: UB?` was
+        // asking about -- the write is in bounds because the count handed to C is
+        // the count that was allocated, not an independently derived number.
+        let status = unsafe {
+            api.GetDimensions.unwrap()(tensor_info_ptr, node_dims.as_mut_ptr(), num_dims)
+        };
+        // SAFETY: `status` is the value `GetDimensions` just returned, so it is null or
+        // an `OrtStatus` this process owns and has not released, and it is not used
+        // again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::GetDimensions)?;
+    }
     Ok(node_dims)
 }
 
@@ -1155,7 +1207,22 @@ mod dangerous {
             io_type,
             node_dims
                 .into_iter()
-                .map(|d| if d == -1 { None } else { Some(d as u32) })
+                // `None` means "dynamic", i.e. the model did not fix this
+                // dimension. This was `if d == -1 { None } else { Some(d as u32) }`,
+                // which pinned the *sentinel* rather than the property: the C
+                // type is `int64_t`, the header does not promise `-1` is the only
+                // negative value ORT will ever report for a symbolic dimension,
+                // and a `-2` came back out of that expression as
+                // `Some(4_294_967_294)` -- a concrete dimension nobody declared,
+                // which `validate_inputs` would then enforce against every input.
+                //
+                // `u32::try_from` is the whole rule in one call: every negative
+                // becomes `None`, and so does anything too large for the `u32`
+                // this type stores, which the old cast would have truncated into
+                // a different concrete number. Reporting an out-of-range
+                // dimension as unconstrained is permissive; reporting it as a
+                // wrong constraint is not.
+                .map(|d| u32::try_from(d).ok())
                 .collect(),
         ))
     }

@@ -332,10 +332,10 @@ pub enum OrtDownloadError {
 /// # Why it owns rather than borrows
 ///
 /// Every `OrtStatus` the C API produces must be handed back with
-/// `ReleaseStatus`. The crate had **zero** `ReleaseStatus` call sites across 24
-/// `status_to_result` callers, so every error the runtime ever reported leaked
-/// its status object. [`Drop`] releases it on every path -- success, error, and
-/// unwind alike.
+/// `ReleaseStatus`. The crate had **zero** `ReleaseStatus` call sites across
+/// every one of its `status_to_result` callers, so every error the runtime ever
+/// reported leaked its status object. [`Drop`] releases it on every path --
+/// success, error, and unwind alike.
 pub(crate) struct Status(NonNull<sys::OrtStatus>);
 
 impl Status {
@@ -445,9 +445,24 @@ pub(crate) fn assert_not_null_pointer<T>(ptr: *const T, name: &str) -> Result<()
 /// Turns the `OrtStatus` an `OrtApi` function returned into a `Result`, and
 /// releases the status either way.
 ///
-/// This is the single funnel every C API return value in this crate passes
+/// This is the single funnel every `OrtStatus` this crate receives passes
 /// through, which is what makes "`ReleaseStatus` on every path" a property of
-/// one function rather than of 24 call sites.
+/// one function rather than of the **33** call sites that feed it -- 30 in the
+/// library and 3 in unit tests, drawn from the 27 status-returning `OrtApi`
+/// functions this crate calls.
+///
+/// That claim is checkable, and it was **false as shipped**: this paragraph used
+/// to say 24, and `SessionBuilder::with_optimization_level` was calling
+/// `SetSessionGraphOptimizationLevel` -- an `ORT_API2_STATUS`
+/// (`onnxruntime_c_api.h:1581-1582`), so it returns an `OrtStatusPtr` -- while
+/// discarding the return value entirely. A failure there leaked the status
+/// object *and* was reported to the caller as `Ok`. It is routed now.
+///
+/// To re-derive the number rather than trust it: list every `OrtApi` vtable slot
+/// named anywhere under `src/`, keep the ones the C header declares with
+/// `ORT_API2_STATUS` (the `Release*` family and `GetErrorMessage` /
+/// `GetErrorCode` / `CreateStatus` return void or a plain value and have nothing
+/// to route), and check that each invocation binds its result and hands it here.
 ///
 /// # Safety
 ///
