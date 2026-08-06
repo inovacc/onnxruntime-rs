@@ -88,6 +88,17 @@ pub enum OrtError {
     /// Error occurred when filling a tensor with string data
     #[error("Failed to fill string tensor: {0}")]
     FillStringTensor(OrtApiError),
+    /// Error occurred when asking how many bytes a string tensor's contents
+    /// occupy in total.
+    ///
+    /// The first half of the read path [`Value::try_strings`](crate::Value::try_strings)
+    /// takes: `GetStringTensorContent` writes every string into one caller-supplied
+    /// buffer, and this is the only way to learn how big that buffer has to be.
+    #[error("Failed to get string tensor data length: {0}")]
+    GetStringTensorDataLength(OrtApiError),
+    /// Error occurred when reading a string tensor's contents.
+    #[error("Failed to get string tensor content: {0}")]
+    GetStringTensorContent(OrtApiError),
     /// Error occurred when checking if ONNX tensor was properly initialized
     #[error("Failed to check if tensor: {0}")]
     IsTensor(OrtApiError),
@@ -305,6 +316,46 @@ pub enum OrtError {
         ptr: usize,
         /// The alignment the requested Rust type requires.
         align: usize,
+    },
+    /// A string tensor's contents could not be cut apart with the offsets the
+    /// runtime reported for them.
+    ///
+    /// `GetStringTensorContent` writes every string end to end into one buffer
+    /// and reports the *start* offset of each, so element `i` spans
+    /// `offsets[i]..offsets[i + 1]` and the last runs to the total length. Those
+    /// numbers come from the runtime, and
+    /// [`Value::try_strings`](crate::Value::try_strings) builds slice ranges out
+    /// of them -- so they are checked to lie inside the buffer rather than
+    /// indexed with, which would be a panic at best.
+    ///
+    /// Reaching this means the runtime reported offsets that are not
+    /// non-decreasing or that run past the length it itself reported.
+    #[error(
+        "string tensor element {index} spans {start}..{end} of a {total}-byte buffer, which is not a valid range"
+    )]
+    StringTensorOffsets {
+        /// The element whose range could not be taken.
+        index: usize,
+        /// The start offset the runtime reported for it.
+        start: usize,
+        /// Where it would end -- the next element's start offset, or the total
+        /// length for the last element.
+        end: usize,
+        /// The total byte length the runtime reported for all the strings.
+        total: usize,
+    },
+    /// A string tensor element was not valid UTF-8.
+    ///
+    /// ONNX string tensors are documented as UTF-8, but nothing enforces it for
+    /// a tensor a model produced, so this is reported rather than papered over
+    /// with replacement characters -- a silently mangled string is harder to
+    /// notice than a refused one.
+    #[error("string tensor element {index} is not valid UTF-8: {source}")]
+    StringTensorNotUtf8 {
+        /// The element that failed to decode.
+        index: usize,
+        /// What was wrong with its bytes.
+        source: std::str::Utf8Error,
     },
     /// Error occurred when checking if ONNX tensor was properly initialized
     #[error("Failed to check if tensor")]

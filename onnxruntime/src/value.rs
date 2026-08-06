@@ -48,11 +48,39 @@
 //! that rebuilds its inputs every step pays a fresh allocation and a fresh copy
 //! per token; one that owns its buffers and rewrites them through
 //! [`Value::try_view_mut`] pays neither.
+//!
+//! # Strings are the exception, and they own nothing
+//!
+//! A **string** tensor is not a buffer of `T` at all. Its storage is an array of
+//! C++ `std::string` objects, so there is no Rust type whose bytes could be lent
+//! to the runtime and no `T` for which `try_view::<T>()` could ever be sound --
+//! which is why [`TensorElement`] is deliberately not implemented for any string
+//! type and why [`Value::try_view`] refuses [`ElementType::String`] outright.
+//!
+//! So the string path is a different API from end to end, and it inverts the
+//! ownership question rather than answering it:
+//!
+//! * [`Value::from_strings`] calls `CreateTensorAsOrtValue`, which asks the
+//!   runtime's own **allocator** for the storage, and then `FillStringTensor`,
+//!   which **copies** each string in. There is no caller buffer for the runtime
+//!   to borrow, so `_buffer` is `None` -- the same shape as an inference output,
+//!   and for the same reason: these bytes are the runtime's.
+//! * [`Value::try_strings`] reads them back with `GetStringTensorDataLength` +
+//!   `GetStringTensorContent` and returns **owned** `String`s. Owned, not
+//!   borrowed, because handing out a view would mean handing out a pointer into
+//!   a `std::string[]`, and that is exactly what has no sound Rust spelling.
+//!
+//! Because `_buffer` is `None`, a string tensor is automatically on the refusing
+//! side of every rule that asks `owns_its_buffer` -- it can never be
+//! borrowed mutably, and it can never be supplied to
+//! [`Session::run_into`](crate::session::Session::run_into) as a pre-allocated
+//! output slot. Those restrictions did not have to be extended to cover it; it
+//! arrives already inside them.
 
 use std::{
     any::Any,
     convert::TryFrom,
-    ffi::c_void,
+    ffi::{CString, c_char, c_void},
     fmt,
     mem::{align_of, size_of},
     ptr::NonNull,
@@ -175,6 +203,46 @@ impl TensorTypeAndShape {
         unsafe { status_to_result(status) }.map_err(OrtError::GetTensorTypeAndShape)?;
         Ok(count)
     }
+
+    /// The tensor's shape as `usize` extents, plus their product, with every
+    /// step that makes those numbers trustworthy already performed.
+    ///
+    /// The order is load-bearing and is the reason this is one function rather
+    /// than a habit repeated at each call site:
+    ///
+    /// 1. every dimension is checked non-negative **first**, because
+    ///    [`element_count`](Self::element_count) multiplies them as `size_t` and
+    ///    a single negative entry makes it report `usize::MAX`;
+    /// 2. the product is computed with `checked_mul`, so an overflow is an error
+    ///    rather than a wrapped length;
+    /// 3. only then is the runtime's own count asked for, and it must agree.
+    ///
+    /// Shared by [`Value::checked_tensor_data`] and [`Value::try_strings`],
+    /// which need the same guarantees for different reasons -- the first sizes a
+    /// view of `T`, the second sizes an offsets array the runtime writes into --
+    /// and which must not come to disagree about what a valid shape is.
+    fn checked_shape(&self) -> Result<(Vec<usize>, usize)> {
+        let dims = self.dimensions()?;
+        if dims.iter().any(|&d| d < 0) {
+            return Err(OrtError::NegativeDimension { shape: dims });
+        }
+
+        let mut shape: Vec<usize> = Vec::with_capacity(dims.len());
+        let mut count: usize = 1;
+        for &d in &dims {
+            // Non-negative, checked immediately above.
+            let d = d as usize;
+            count = count.checked_mul(d).ok_or(OrtError::InvalidDimensions)?;
+            shape.push(d);
+        }
+
+        // Now that it is safe to ask: the dimensions a caller builds a length
+        // from must be the dimensions the runtime sized the tensor with.
+        if self.element_count()? != count {
+            return Err(OrtError::InvalidDimensions);
+        }
+        Ok((shape, count))
+    }
 }
 
 impl Drop for TensorTypeAndShape {
@@ -235,11 +303,13 @@ unsafe fn element_type_of(value: *const sys::OrtValue) -> Result<ElementType> {
 /// `tests::from_array_still_rejects_an_element_type_the_crate_has_no_path_for`
 /// pins that: it builds a *sound* [`TensorElement`] impl for ONNX
 /// `FLOAT8E4M3FN` and this function still refuses it. `String` is the one that
-/// could not be fixed by any `T`: its data is `std::string[]`, never `T[]`.
+/// could not be fixed by any `T`: its data is `std::string[]`, never `T[]`, so
+/// it is not reached through this gate at all -- [`Value::from_strings`] does
+/// not hand a Rust buffer to the runtime and therefore never asks this question.
 ///
-/// Called from one place -- [`Value::from_owned_buffer`], the tail both
-/// constructors share -- so `from_array` and `from_vec` cannot come to disagree
-/// about what this crate can move.
+/// Called from one place -- `Value::from_owned_buffer`, the tail the two
+/// buffer-lending constructors share -- so `from_array` and `from_vec` cannot
+/// come to disagree about what this crate can move.
 fn check_movable_element_type(ty: ElementType) -> Result<()> {
     match ty {
         ElementType::Float
@@ -260,6 +330,32 @@ fn check_movable_element_type(ty: ElementType) -> Result<()> {
         | ElementType::Bfloat16 => Ok(()),
         other => Err(OrtError::UnsupportedElementType(other)),
     }
+}
+
+/// The process-wide default allocator.
+///
+/// Needed only by the string path: `CreateTensorAsOrtValue` asks an allocator
+/// for the tensor's storage, where `CreateTensorWithDataAsOrtValue` borrows the
+/// caller's. The C API documents this particular allocator as a single instance
+/// shared by every caller which "should NOT be freed"
+/// (`onnxruntime_c_api.h`, `GetAllocatorWithDefaultOptions`), which is why this
+/// hands back a bare pointer with no guard type around it: there is nothing to
+/// release, and wrapping it would invent an ownership that does not exist.
+fn default_allocator() -> Result<*mut sys::OrtAllocator> {
+    let api = api()?;
+    let mut allocator: *mut sys::OrtAllocator = std::ptr::null_mut();
+    // SAFETY: `allocator` is a valid out-parameter this frame owns and borrows
+    // uniquely; the call only writes to it. Nothing is transferred -- the
+    // allocator is process-wide and outlives every `Value`.
+    let status = unsafe { api.GetAllocatorWithDefaultOptions.unwrap()(&mut allocator) };
+    // SAFETY: `status` is the value `GetAllocatorWithDefaultOptions` just
+    // returned, so it is null or an `OrtStatus` this process owns and has not
+    // released, and it is not used again after ownership transfers here.
+    unsafe { status_to_result(status) }.map_err(OrtError::Allocator)?;
+    if allocator.is_null() {
+        return Err(OrtError::PointerShouldNotBeNull("Allocator".to_owned()));
+    }
+    Ok(allocator)
 }
 
 /// A tensor owned by this process.
@@ -443,6 +539,171 @@ impl Value {
         // header; the element allocation is not read, not written and not
         // reallocated, which is what makes this constructor free.
         Self::from_owned_buffer(data, shape)
+    }
+
+    /// Builds a **string** tensor, copying each string into the runtime's own
+    /// storage.
+    ///
+    /// The odd one out among the constructors, and deliberately so. A string
+    /// tensor's storage is an array of C++ `std::string` objects, not a run of
+    /// `T`, so there is nothing for the runtime to *borrow*: this calls
+    /// `CreateTensorAsOrtValue`, which asks the default allocator to create the
+    /// storage, and then `FillStringTensor`, which copies the bytes in. The
+    /// returned `Value` therefore has no owned buffer -- `_buffer` is `None`,
+    /// the same shape as an inference output -- which is exactly right, because
+    /// the bytes really are the runtime's.
+    ///
+    /// One consequence follows for free rather than by a new rule:
+    /// [`try_view_mut`](Self::try_view_mut) and
+    /// [`Session::run_into`](crate::session::Session::run_into) both refuse a
+    /// tensor whose buffer this crate did not allocate, so both already refuse
+    /// this one.
+    ///
+    /// Read it back with [`try_strings`](Self::try_strings).
+    /// [`try_view`](Self::try_view) will **not** read it, whatever `T` is asked
+    /// for: `GetTensorMutableData` would hand back a `std::string[]`, which is
+    /// not `T[]` for any `T`, so it is refused with
+    /// [`OrtError::UnsupportedElementType`].
+    ///
+    /// `shape` is separate from the data for the same reason it is in
+    /// [`from_vec`](Self::from_vec) -- a slice is flat -- and is checked against
+    /// it rather than trusted.
+    ///
+    /// # Errors
+    ///
+    /// * [`OrtError::ShapeDataMismatch`] if `product(shape) != strings.len()`.
+    /// * [`OrtError::InvalidDimensions`] if an extent does not fit in the C
+    ///   API's signed dimension type, or the element count overflows.
+    /// * [`OrtError::CreateTensor`] if the runtime rejects the tensor.
+    /// * [`OrtError::CStringNulError`] if a string contains an interior NUL
+    ///   byte. `FillStringTensor` takes NUL-terminated strings and measures each
+    ///   with `strlen`, so such a string cannot be handed over without being
+    ///   silently truncated at the NUL.
+    /// * [`OrtError::FillStringTensor`] if the runtime rejects the contents.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # fn main() -> onnxruntime::Result<()> {
+    /// use onnxruntime::{ElementType, OrtError, Value};
+    ///
+    /// let value = Value::from_strings(&["olá", "", "mundo"], [3])?;
+    /// assert_eq!(value.element_type()?, ElementType::String);
+    /// assert_eq!(value.shape()?, vec![3]);
+    /// assert_eq!(value.try_strings()?, vec!["olá", "", "mundo"]);
+    ///
+    /// // Not viewable as bytes -- the storage is `std::string[]`, not `u8[]`:
+    /// assert!(matches!(
+    ///     value.try_view::<u8>(),
+    ///     Err(OrtError::UnsupportedElementType(ElementType::String))
+    /// ));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn from_strings<S>(strings: &[S], shape: impl AsRef<[usize]>) -> Result<Self>
+    where
+        S: AsRef<str>,
+    {
+        let shape_i64: Vec<i64> = shape
+            .as_ref()
+            .iter()
+            .map(|&d| i64::try_from(d).map_err(|_| OrtError::InvalidDimensions))
+            .collect::<Result<Vec<i64>>>()?;
+
+        // The shape must describe the slice. Nothing is lent out on this path,
+        // so a disagreement is not a memory-safety problem the way it is in
+        // `from_owned_buffer` -- but a tensor the runtime sizes for more
+        // elements than were supplied would silently hold empty strings the
+        // caller never wrote, and one sized for fewer would silently drop the
+        // tail. Both are refused for the same reason `from_vec` refuses them.
+        let mut described: usize = 1;
+        for &d in shape.as_ref() {
+            described = described
+                .checked_mul(d)
+                .ok_or(OrtError::InvalidDimensions)?;
+        }
+        if described != strings.len() {
+            return Err(OrtError::ShapeDataMismatch {
+                expected: described,
+                actual: strings.len(),
+                shape: shape_i64,
+            });
+        }
+
+        let api = api()?;
+        let allocator = default_allocator()?;
+
+        let mut out: *mut sys::OrtValue = std::ptr::null_mut();
+        // SAFETY: `allocator` is the process-wide default allocator, which the
+        // C API documents as always valid and never freed. `shape_i64` is a
+        // local that outlives the call and has exactly `shape_i64.len()`
+        // entries, each derived from a `usize` and therefore non-negative.
+        // Unlike `CreateTensorWithDataAsOrtValue` this asks the runtime to
+        // *allocate* the storage, so no Rust buffer is lent out and there is
+        // nothing here that has to outlive the tensor. `out` is a valid
+        // out-parameter this frame owns.
+        let status = unsafe {
+            api.CreateTensorAsOrtValue.unwrap()(
+                allocator,
+                shape_i64.as_ptr(),
+                shape_i64.len(),
+                ElementType::String.into(),
+                &mut out,
+            )
+        };
+        // SAFETY: `status` is the value `CreateTensorAsOrtValue` just returned,
+        // so it is null or an `OrtStatus` this process owns and has not
+        // released, and it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::CreateTensor)?;
+
+        let ptr = NonNull::new(out)
+            .ok_or_else(|| OrtError::PointerShouldNotBeNull("Tensor".to_owned()))?;
+
+        // Ownership is taken **here**, before anything else that can fail. Both
+        // steps below are fallible, and every early return from this point on
+        // drops this `Value` and so runs `ReleaseValue` exactly once. The
+        // predecessor of this constructor built its wrapper last and leaked the
+        // `OrtValue` whenever a string turned out to contain a NUL byte.
+        let value = Value {
+            ptr,
+            _buffer: None,
+            _memory_info: None,
+        };
+
+        // `FillStringTensor` takes NUL-terminated UTF-8, so each string needs a
+        // terminated copy. `CString::new` is also the check that the string has
+        // no interior NUL -- without it the runtime's `strlen` would silently
+        // truncate at the first one.
+        let terminated: Vec<CString> = strings
+            .iter()
+            .map(|s| CString::new(s.as_ref().as_bytes()))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(OrtError::CStringNulError)?;
+        let pointers: Vec<*const c_char> = terminated.iter().map(|c| c.as_ptr()).collect();
+
+        // A zero-element tensor has nothing to fill, and skipping the call keeps
+        // the dangling pointer an empty `Vec` yields from reaching C at all.
+        if !pointers.is_empty() {
+            // SAFETY: `value.ptr` is the string `OrtValue` created above and
+            // not yet released -- `value` owns it and is alive for this call.
+            // `pointers` is a local slice of exactly `strings.len()` pointers,
+            // each borrowed from a `CString` in `terminated`, which is still in
+            // scope: every pointer is non-null, NUL-terminated and valid UTF-8
+            // for the whole call. `strings.len()` is the tensor's element count,
+            // checked against `shape` above, so the runtime writes exactly as
+            // many strings as it allocated. `FillStringTensor` copies into the
+            // tensor's own storage, which is what lets both locals be dropped
+            // when this function returns.
+            let status = unsafe {
+                api.FillStringTensor.unwrap()(value.ptr.as_ptr(), pointers.as_ptr(), pointers.len())
+            };
+            // SAFETY: `status` is the value `FillStringTensor` just returned, so
+            // it is null or an `OrtStatus` this process owns and has not
+            // released, and it is not used again after ownership transfers here.
+            unsafe { status_to_result(status) }.map_err(OrtError::FillStringTensor)?;
+        }
+
+        Ok(value)
     }
 
     /// Lends a buffer this crate already owns to the runtime as a tensor.
@@ -784,6 +1045,193 @@ impl Value {
         Ok(unsafe { ArrayViewMut::from_shape_ptr(IxDyn(&shape), data) })
     }
 
+    /// Reads a **string** tensor back as owned `String`s, in row-major order.
+    ///
+    /// # Why owned, and why not a view
+    ///
+    /// Every other read path on this type hands out an `ArrayView` borrowed from
+    /// `&self`. This one cannot, and the reason is not ergonomic: a string
+    /// tensor's storage is an array of C++ `std::string` objects. There is no
+    /// Rust type with that layout, so there is no `T` for which a view would be
+    /// anything but a reinterpretation of foreign objects -- which is exactly
+    /// what [`try_view`](Self::try_view) refuses to do. The runtime's own way
+    /// out is `GetStringTensorContent`, which **copies** the bytes into a buffer
+    /// the caller supplies; so a copy is what the C API offers, and owned
+    /// `String`s are the honest Rust spelling of it.
+    ///
+    /// The shape is not returned with them -- ask [`shape`](Self::shape), which
+    /// reads it from the same live tensor. `strings.len()` is `product(shape)`.
+    ///
+    /// # The offsets are what makes this correct
+    ///
+    /// `GetStringTensorContent` writes every string end to end into one buffer
+    /// with **no separators and no NUL terminators**, and reports where each one
+    /// starts:
+    ///
+    /// > Given `value` is a string tensor with the strings `{ "This" "is" "a"
+    /// > "test" }` [...] `s` will contain `"Thisisatest"`, `offsets` will
+    /// > contain `{ 0, 4, 6, 7 }`. The length of the last string is just
+    /// > `s_len - offsets[last]`.
+    /// >
+    /// > -- `onnxruntime_c_api.h`, `GetStringTensorContent`
+    ///
+    /// So element `i` spans `offsets[i]..offsets[i + 1]`, and the last one runs
+    /// to the total length. Two cases make that arithmetic load-bearing rather
+    /// than decorative, and both are pinned by
+    /// `tests::a_string_tensor_round_trips_including_non_ascii_and_empty`:
+    ///
+    /// * an **empty** string contributes no bytes at all, so it shows up only as
+    ///   two equal offsets -- there is no other trace of it in the buffer;
+    /// * a **non-ASCII** string contributes its UTF-8 *byte* length, which is
+    ///   not its character count. Anything that counted characters would slice
+    ///   in the middle of a code point.
+    ///
+    /// # Errors
+    ///
+    /// * [`OrtError::IsTensorCheck`] if the `OrtValue` is not a tensor.
+    /// * [`OrtError::TypeMismatch`] if the tensor does not hold strings. The
+    ///   mirror of [`try_view`](Self::try_view)'s gate, from the other side:
+    ///   there, `String` is the type that is refused; here it is the only one
+    ///   accepted.
+    /// * [`OrtError::NegativeDimension`] / [`OrtError::InvalidDimensions`] if
+    ///   the reported shape cannot be trusted to size the offsets array.
+    /// * [`OrtError::GetStringTensorDataLength`] or
+    ///   [`OrtError::GetStringTensorContent`] if the runtime refuses the read.
+    /// * [`OrtError::StringTensorOffsets`] if the offsets the runtime reports do
+    ///   not describe ranges inside the buffer it filled.
+    /// * [`OrtError::StringTensorNotUtf8`] if an element is not valid UTF-8.
+    ///   ONNX string tensors are documented as UTF-8, but a model is free to put
+    ///   arbitrary bytes in one, and inventing replacement characters would hide
+    ///   that.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// # fn main() -> onnxruntime::Result<()> {
+    /// use onnxruntime::{OrtError, Value};
+    ///
+    /// let value = Value::from_strings(&["日本語", "", "x"], [3])?;
+    /// assert_eq!(value.try_strings()?, vec!["日本語", "", "x"]);
+    ///
+    /// // A tensor that does not hold strings is refused, not decoded:
+    /// let floats = Value::from_vec(vec![1.0_f32, 2.0], [2])?;
+    /// assert!(matches!(
+    ///     floats.try_strings(),
+    ///     Err(OrtError::TypeMismatch { .. })
+    /// ));
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn try_strings(&self) -> Result<Vec<String>> {
+        let api = api()?;
+
+        // (0) A tensor, first, exactly as `checked_tensor_data` does it: every
+        //     call below is documented for tensors only.
+        let mut is_tensor = 0;
+        // SAFETY: `self.ptr` is the `OrtValue` this `Value` owns and has not
+        // released; `is_tensor` is a valid out-parameter this frame owns.
+        let status = unsafe { api.IsTensor.unwrap()(self.ptr.as_ptr(), &mut is_tensor) };
+        // SAFETY: `status` is the value `IsTensor` just returned, so it is null or
+        // an `OrtStatus` this process owns and has not released, and it is not used
+        // again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::IsTensor)?;
+        if is_tensor != 1 {
+            return Err(OrtError::IsTensorCheck);
+        }
+
+        // SAFETY: `self.ptr` is the `OrtValue` this `Value` owns. It is released
+        // only by `Drop`, and `self` is alive for this borrow.
+        let info = unsafe { TensorTypeAndShape::of(self.ptr.as_ptr()) }?;
+
+        // (1) THE TYPE GATE, and it is the same gate `try_view` applies with the
+        //     sides swapped. `GetStringTensorContent` on a non-string tensor is
+        //     not merely wrong output: it would be asked to write `count`
+        //     offsets and copy bytes out of storage that is not `std::string[]`.
+        let actual = info.element_type()?;
+        if actual != ElementType::String {
+            return Err(OrtError::TypeMismatch {
+                requested: ElementType::String,
+                actual,
+            });
+        }
+
+        // (2) Dimensions before any length -- the shared check, for the same
+        //     reasons it gives. `count` is what sizes the offsets array the
+        //     runtime is about to write into, so a wrong one is a write past
+        //     the end of that allocation.
+        let (_shape, count) = info.checked_shape()?;
+        if count == 0 {
+            // No elements, so no offsets to write and no bytes to read. Also the
+            // case where an empty `Vec`'s dangling pointer would otherwise be
+            // handed to C for the offsets array.
+            return Ok(Vec::new());
+        }
+
+        // (3) How many bytes all the strings occupy together. There is no other
+        //     way to size the buffer `GetStringTensorContent` fills, and it
+        //     fails rather than truncating if the buffer is too small.
+        let mut total: usize = 0;
+        // SAFETY: `self.ptr` is the live `OrtValue` this `Value` owns, and the
+        // checks above established it is a string tensor -- this call's stated
+        // precondition. `total` is a valid out-parameter this frame owns.
+        let status =
+            unsafe { api.GetStringTensorDataLength.unwrap()(self.ptr.as_ptr(), &mut total) };
+        // SAFETY: `status` is the value `GetStringTensorDataLength` just returned,
+        // so it is null or an `OrtStatus` this process owns and has not released,
+        // and it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::GetStringTensorDataLength)?;
+
+        // `total` is legitimately 0 when every element is the empty string. The
+        // spare byte is so that the pointer handed to C always points into a
+        // real allocation rather than at `Vec`'s dangling one; `total` is still
+        // what is passed as the length, so the runtime never writes into it.
+        let mut bytes = vec![0_u8; total.max(1)];
+        let mut offsets = vec![0_usize; count];
+        // SAFETY: `self.ptr` is the live string tensor established above.
+        // `bytes` is a heap allocation of at least `total` bytes and `total` is
+        // the length passed with it, so the runtime writes inside it -- and it
+        // is the value the runtime itself just reported as the exact size
+        // needed. `offsets` has exactly `count` elements and `count` is the
+        // element count the same info object reported and cross-checked one
+        // call ago, so the offsets write stays inside its allocation too. Both
+        // locals outlive the call and are borrowed uniquely for it.
+        let status = unsafe {
+            api.GetStringTensorContent.unwrap()(
+                self.ptr.as_ptr(),
+                bytes.as_mut_ptr() as *mut c_void,
+                total,
+                offsets.as_mut_ptr(),
+                count,
+            )
+        };
+        // SAFETY: `status` is the value `GetStringTensorContent` just returned, so
+        // it is null or an `OrtStatus` this process owns and has not released, and
+        // it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::GetStringTensorContent)?;
+
+        // (4) Cut the one buffer back into `count` strings. The offsets come
+        //     from the runtime, so the ranges they describe are validated
+        //     rather than indexed with -- `bytes.get(..)` returning `None` is
+        //     an error here, never a panic and never a read past `total`.
+        let mut strings = Vec::with_capacity(count);
+        for i in 0..count {
+            let start = offsets[i];
+            let end = if i + 1 < count { offsets[i + 1] } else { total };
+            let slice = bytes.get(start..end).filter(|_| end <= total).ok_or(
+                OrtError::StringTensorOffsets {
+                    index: i,
+                    start,
+                    end,
+                    total,
+                },
+            )?;
+            let text = std::str::from_utf8(slice)
+                .map_err(|source| OrtError::StringTensorNotUtf8 { index: i, source })?;
+            strings.push(text.to_owned());
+        }
+        Ok(strings)
+    }
+
     /// Every check [`try_view`](Self::try_view) and
     /// [`try_view_mut`](Self::try_view_mut) share, and the pointer they both
     /// build their view from.
@@ -855,35 +1303,20 @@ impl Value {
             });
         }
 
-        // (3) Dimensions BEFORE any length. `GetTensorShapeElementCount`
-        //     multiplies the dimensions as `size_t`, so one negative dimension
-        //     makes it return `usize::MAX`; a slice built from that length would
-        //     cover the whole address space.
-        let dims = info.dimensions()?;
-        if dims.iter().any(|&d| d < 0) {
-            return Err(OrtError::NegativeDimension { shape: dims });
-        }
+        // (3) Dimensions BEFORE any length, and the runtime's own element count
+        //     cross-checked against them. All of that lives in
+        //     `TensorTypeAndShape::checked_shape`, which states why each step
+        //     precedes the next; `try_strings` needs the identical guarantees,
+        //     and one function is what stops the two from drifting apart.
+        let (shape, count) = info.checked_shape()?;
 
-        let mut shape: Vec<usize> = Vec::with_capacity(dims.len());
-        let mut count: usize = 1;
-        for &d in &dims {
-            // Non-negative, checked immediately above.
-            let d = d as usize;
-            count = count.checked_mul(d).ok_or(OrtError::InvalidDimensions)?;
-            shape.push(d);
-        }
         // `ArrayView::from_shape_ptr` requires the whole span to be a valid
-        // single allocation, which caps it at `isize::MAX` bytes.
+        // single allocation, which caps it at `isize::MAX` bytes. Only this
+        // path needs it -- it is the only one that builds a view of `T`.
         let byte_len = count
             .checked_mul(size_of::<T>())
             .ok_or(OrtError::InvalidDimensions)?;
         if byte_len > isize::MAX as usize {
-            return Err(OrtError::InvalidDimensions);
-        }
-        // Cross-check against the runtime's own count, now that it is safe to
-        // ask: the dimensions this view is built from must be the dimensions the
-        // runtime sized the buffer with.
-        if info.element_count()? != count {
             return Err(OrtError::InvalidDimensions);
         }
 
@@ -1848,5 +2281,323 @@ mod tests {
                 .collect::<Vec<_>>(),
             BF16_PATTERNS.to_vec()
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // String tensors
+    // -----------------------------------------------------------------------
+
+    /// The total byte length the **runtime** reports for a string tensor's
+    /// contents, read straight from `GetStringTensorDataLength`.
+    ///
+    /// Taken from the C API rather than computed from what `try_strings`
+    /// returned, for the same reason `tensor_data_address` is: it is the one
+    /// number that is a statement about the runtime's storage rather than about
+    /// this crate's decoding of it. A `from_strings` that mangled the encoding
+    /// and a `try_strings` that unmangled it symmetrically would satisfy a
+    /// round-trip and would be caught here.
+    fn string_tensor_byte_length(value: &Value) -> usize {
+        let api = api().expect("the tests need a loadable ONNX Runtime; see .cargo/config.toml");
+        let mut len: usize = 0;
+        // SAFETY: `value.ptr` is the live `OrtValue` the `Value` owns and has
+        // not released, and every caller below passes a string tensor. `len` is
+        // a valid out-parameter this frame owns.
+        let status =
+            unsafe { api.GetStringTensorDataLength.unwrap()(value.ptr.as_ptr(), &mut len) };
+        // SAFETY: `status` is the value `GetStringTensorDataLength` just returned,
+        // so it is null or an `OrtStatus` this process owns and has not released,
+        // and it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.unwrap();
+        len
+    }
+
+    /// **The round trip**, and the two cases that make it worth running.
+    ///
+    /// `GetStringTensorContent` concatenates every string into one buffer with
+    /// no separators and reports each one's *start* offset, so the whole read
+    /// path is offset arithmetic. A fixture of equal-length ASCII words would
+    /// pass under several wrong implementations. These do not:
+    ///
+    /// * **`""`** contributes zero bytes. It exists in the result only as two
+    ///   equal offsets -- an implementation that advanced by a fixed stride, or
+    ///   that treated a zero-length run as absent, loses it or shifts every
+    ///   later element.
+    /// * **`"héllo"` / `"日本語"`** contribute six and nine *bytes* while being
+    ///   five and three *characters*. Anything counting characters slices in the
+    ///   middle of a code point, which `from_utf8` then refuses -- so this is
+    ///   also the case that proves the decode is byte-exact rather than lossy.
+    /// * The strings have **different lengths**, so a single wrong offset
+    ///   corrupts every element after it rather than being invisible.
+    ///
+    /// The byte length is asserted against the runtime's own count as well, so
+    /// the encoding is measured on the C side and not only inferred from what
+    /// came back.
+    #[test]
+    fn a_string_tensor_round_trips_including_non_ascii_and_empty() {
+        let source = ["héllo", "", "日本語", "x", "  padded  ", "🦀"];
+        let value = Value::from_strings(&source, [6]).unwrap();
+
+        assert_eq!(value.element_type().unwrap(), ElementType::String);
+        assert_eq!(value.shape().unwrap(), vec![6]);
+
+        // 6 + 0 + 9 + 1 + 10 + 4 == 30 UTF-8 bytes, measured by the runtime.
+        let expected_bytes: usize = source.iter().map(|s| s.len()).sum();
+        assert_eq!(expected_bytes, 30);
+        assert_eq!(
+            string_tensor_byte_length(&value),
+            expected_bytes,
+            "the runtime must be holding the UTF-8 BYTES of these strings; a \
+             character count would report {} instead",
+            source.iter().map(|s| s.chars().count()).sum::<usize>()
+        );
+
+        let back = value.try_strings().unwrap();
+        assert_eq!(
+            back,
+            source.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        // Spelled out once, so the failure message names the element rather
+        // than dumping the whole vector.
+        assert_eq!(back[1], "", "the empty string must survive as an element");
+        assert_eq!(back[2], "日本語");
+        assert_eq!(back[2].len(), 9);
+        assert_eq!(back[5], "🦀");
+    }
+
+    /// The empty string in every position, including both ends.
+    ///
+    /// The first element's offset is 0 whether or not it is empty, and the last
+    /// element's length is derived from the *total* rather than from a following
+    /// offset -- so those two are the ones an off-by-one would still get right
+    /// by accident in the fixture above. Here they cannot.
+    #[test]
+    fn empty_strings_survive_in_every_position() {
+        for (case, source) in [
+            ("leading", vec!["", "a", "bb"]),
+            ("middle", vec!["a", "", "bb"]),
+            ("trailing", vec!["a", "bb", ""]),
+            ("all empty", vec!["", "", ""]),
+        ] {
+            let value = Value::from_strings(&source, [3]).unwrap();
+            assert_eq!(
+                value.try_strings().unwrap(),
+                source,
+                "the {case} empty string was not read back"
+            );
+        }
+    }
+
+    /// Rank > 1, in row-major order -- and the replacement for the rank-3
+    /// coverage the deleted `OrtTensor` tests carried.
+    #[test]
+    fn from_strings_builds_a_multidimensional_string_tensor() {
+        let source = [
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12",
+        ];
+        let value = Value::from_strings(&source, [2, 2, 3]).unwrap();
+
+        assert_eq!(value.element_type().unwrap(), ElementType::String);
+        assert_eq!(value.shape().unwrap(), vec![2, 2, 3]);
+        assert_eq!(
+            value.try_strings().unwrap(),
+            source.iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    /// Rank 0 and a zero-extent dimension, on the string path.
+    ///
+    /// The empty case is the one with a code path of its own: `try_strings`
+    /// returns early rather than handing C the dangling pointer an empty `Vec`
+    /// yields for the offsets array, and `from_strings` skips `FillStringTensor`
+    /// for the same reason.
+    #[test]
+    fn from_strings_handles_rank_zero_and_empty_tensors() {
+        let scalar = Value::from_strings(&["only"], [0_usize; 0]).unwrap();
+        assert_eq!(scalar.shape().unwrap(), Vec::<i64>::new());
+        assert_eq!(scalar.try_strings().unwrap(), vec!["only".to_string()]);
+
+        let empty = Value::from_strings::<&str>(&[], [0, 3]).unwrap();
+        assert_eq!(empty.shape().unwrap(), vec![0, 3]);
+        assert_eq!(empty.try_strings().unwrap(), Vec::<String>::new());
+
+        // A tensor of nothing but empty strings is a different case from a
+        // tensor of no elements, and both have to work.
+        let blanks = Value::from_strings(&["", ""], [2]).unwrap();
+        assert_eq!(string_tensor_byte_length(&blanks), 0);
+        assert_eq!(blanks.try_strings().unwrap(), vec!["", ""]);
+    }
+
+    /// A slice is flat, so the shape arrives as a second, independent argument
+    /// and the two are compared rather than trusted -- exactly as `from_vec`
+    /// does it.
+    #[test]
+    fn from_strings_rejects_a_shape_that_does_not_describe_the_slice() {
+        match Value::from_strings(&["a", "b"], [3]) {
+            Err(OrtError::ShapeDataMismatch {
+                shape,
+                expected,
+                actual,
+            }) => {
+                assert_eq!(shape, vec![3]);
+                assert_eq!(expected, 3);
+                assert_eq!(actual, 2);
+            }
+            other => panic!(
+                "a shape describing more elements than the slice holds must be \
+                 refused, got {:?}",
+                other.map(|_| "Ok")
+            ),
+        }
+        assert!(matches!(
+            Value::from_strings(&["a", "b", "c", "d"], [2]),
+            Err(OrtError::ShapeDataMismatch { .. })
+        ));
+        // The right shape for the same data is accepted, so the check is not
+        // simply refusing everything.
+        assert!(Value::from_strings(&["a", "b", "c", "d"], [2, 2]).is_ok());
+    }
+
+    /// **The soundness property, restated against the new constructor.**
+    ///
+    /// `Value` can now build a string tensor, and `try_view` must still refuse
+    /// to reinterpret one as `T[]` -- for every `T`, not merely the awkward
+    /// ones. `GetTensorMutableData` documents string tensors as unsupported and
+    /// then does not enforce it (the guard is commented out in the runtime), so
+    /// it would hand back a pointer to a `std::string[]`; this refusal is the
+    /// only thing standing between that and a Rust slice over C++ objects.
+    ///
+    /// The specific error is asserted, not merely "some error": delete the
+    /// guard and the request falls through to the type gate and reports
+    /// `TypeMismatch`, which is also an `Err` and also the wrong answer.
+    #[test]
+    fn try_view_still_refuses_a_string_tensor_built_by_from_strings() {
+        let mut value = Value::from_strings(&["héllo", "", "world"], [3]).unwrap();
+        assert_eq!(value.element_type().unwrap(), ElementType::String);
+
+        for label in ["u8", "i8", "u16", "f32", "i64", "f64"] {
+            let result = match label {
+                "u8" => value.try_view::<u8>().map(|_| ()),
+                "i8" => value.try_view::<i8>().map(|_| ()),
+                "u16" => value.try_view::<u16>().map(|_| ()),
+                "f32" => value.try_view::<f32>().map(|_| ()),
+                "i64" => value.try_view::<i64>().map(|_| ()),
+                _ => value.try_view::<f64>().map(|_| ()),
+            };
+            match result {
+                Err(OrtError::UnsupportedElementType(ElementType::String)) => {}
+                other => panic!(
+                    "try_view::<{label}> on a string tensor must be refused as \
+                     unsupported, got {:?}",
+                    other.map(|_| "Ok")
+                ),
+            }
+        }
+
+        // The mutable path too, and for the *string* reason rather than the
+        // ownership one -- the shared checks run first, so the more specific
+        // error is the one reported.
+        match value.try_view_mut::<u8>() {
+            Err(OrtError::UnsupportedElementType(ElementType::String)) => {}
+            other => panic!(
+                "the mutable path must refuse a string tensor as unsupported, got {:?}",
+                other.map(|_| "Ok")
+            ),
+        }
+
+        // ...and it is on the refusing side of the ownership rule as well,
+        // without that rule having been extended to name strings: the runtime's
+        // allocator owns these bytes, so `_buffer` is `None`.
+        assert!(
+            !value.owns_its_buffer(),
+            "a string tensor's storage belongs to the runtime's allocator, so \
+             the Value must not claim to own a buffer"
+        );
+
+        // The data is still reachable -- this is a restriction on *views*, not
+        // on reading the tensor.
+        assert_eq!(value.try_strings().unwrap(), vec!["héllo", "", "world"]);
+    }
+
+    /// `try_strings` is the mirror of `try_view`'s type gate, and it has to
+    /// refuse from its own side too: a non-string tensor is not decoded, it is
+    /// reported.
+    #[test]
+    fn try_strings_refuses_a_tensor_that_does_not_hold_strings() {
+        let floats = Value::from_vec(vec![1.0_f32, 2.0, 3.0], [3]).unwrap();
+        match floats.try_strings() {
+            Err(OrtError::TypeMismatch { requested, actual }) => {
+                assert_eq!(requested, ElementType::String);
+                assert_eq!(actual, ElementType::Float);
+            }
+            other => panic!(
+                "try_strings on a float tensor must report a type mismatch, got {:?}",
+                other.map(|_| "Ok")
+            ),
+        }
+
+        // A runtime-allocated string tensor with no content written into it is
+        // still readable -- the refusal above is about the element type, not
+        // about who allocated the storage.
+        let runtime_owned = string_tensor();
+        assert_eq!(runtime_owned.try_strings().unwrap(), vec!["", ""]);
+    }
+
+    /// A string with an interior NUL cannot be handed to `FillStringTensor`,
+    /// which takes NUL-terminated strings and measures each with `strlen`.
+    ///
+    /// Refused rather than truncated: silently storing `"a"` for `"a\0b"` is a
+    /// data loss the caller has no way to notice.
+    #[test]
+    fn from_strings_refuses_a_string_with_an_interior_nul() {
+        match Value::from_strings(&["fine", "a\0b"], [2]) {
+            Err(OrtError::CStringNulError(e)) => {
+                assert_eq!(e.nul_position(), 1);
+            }
+            other => panic!(
+                "a string with an interior NUL cannot be represented and must be \
+                 refused, got {:?}",
+                other.map(|_| "Ok")
+            ),
+        }
+    }
+
+    /// `from_strings` accepts anything that is `AsRef<str>`, which is what lets
+    /// a caller pass the `Vec<String>` they already have without rebuilding it
+    /// as a `Vec<&str>`.
+    #[test]
+    fn from_strings_accepts_owned_and_borrowed_strings_alike() {
+        let owned: Vec<String> = vec!["a".to_owned(), "é".to_owned()];
+        let borrowed: Vec<&str> = vec!["a", "é"];
+
+        assert_eq!(
+            Value::from_strings(&owned, [2])
+                .unwrap()
+                .try_strings()
+                .unwrap(),
+            owned
+        );
+        assert_eq!(
+            Value::from_strings(&borrowed, [2])
+                .unwrap()
+                .try_strings()
+                .unwrap(),
+            owned
+        );
+    }
+
+    /// Rank 3 through `from_array`, which is the coverage the deleted
+    /// `orttensor_from_array_3d_i32` carried and the only place in this module
+    /// that exercises a three-dimensional numeric tensor.
+    #[test]
+    fn from_array_builds_a_rank_three_tensor() {
+        let a: Array<i32, _> = Array::from_shape_vec((3, 2, 6), (1..=36_i32).collect()).unwrap();
+        let value = Value::from_array(a.view().into_dyn()).unwrap();
+
+        assert_eq!(value.shape().unwrap(), vec![3, 2, 6]);
+        assert_eq!(value.element_type().unwrap(), ElementType::Int32);
+        let view = value.try_view::<i32>().unwrap();
+        assert_eq!(view.shape(), &[3, 2, 6]);
+        assert_eq!(view[[0, 0, 0]], 1);
+        assert_eq!(view[[2, 1, 5]], 36);
     }
 }

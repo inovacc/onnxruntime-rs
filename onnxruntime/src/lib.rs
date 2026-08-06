@@ -574,9 +574,9 @@ impl From<ElementType> for sys::ONNXTensorElementDataType {
 ///
 /// "1:1" is strict: implementing this trait asserts that a contiguous buffer of
 /// `Self` is *exactly* the byte representation the runtime uses for
-/// [`Self::ELEMENT_TYPE`], because that is the assumption
-/// [`OrtTensor`](tensor/ort_tensor/struct.OrtTensor.html) makes when it hands
-/// the array's memory straight to the C API.
+/// [`Self::ELEMENT_TYPE`], because that is the assumption [`Value`] makes when
+/// it lends the buffer's memory straight to the C API and when
+/// [`Value::try_view`] reads a runtime-owned buffer back as `Self`.
 ///
 /// # Why `bool` is deliberately not implemented
 ///

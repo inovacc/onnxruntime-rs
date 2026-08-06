@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:013 (RFC 3339) 2026-08-06T18:07:18Z -->
+<!-- rev:014 (RFC 3339) 2026-08-06T22:06:00Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -297,15 +297,31 @@ Two consequences worth knowing:
   BL-019 and pinned by
   `float16_tests::the_one_place_this_crate_deliberately_differs_from_half`.
 
-### String tensors cannot be built through `Value`
+### String tensors are read as owned `String`s, never as a view
 
-A Rust `&[String]` is not the `std::string[]` the runtime wants, so
-`Value::from_array` rejects `ElementType::String` rather than handing over
-bytes under a tag that does not describe them, and `Value::try_view` rejects it
-too (`GetTensorMutableData` documents string tensors as unsupported but does not
-actually reject them). The only path in the crate that can build one is the
-transitional `OrtTensor` (`CreateTensorAsOrtValue` + `FillStringTensor`), which
-`Session::run` no longer uses — see `docs/BACKLOG.md` **BL-014**.
+**Narrowed by BL-014.** String tensors *can* now be built and read through
+`Value` — `Value::from_strings` (`CreateTensorAsOrtValue` + `FillStringTensor`)
+and `Value::try_strings` (`GetStringTensorDataLength` +
+`GetStringTensorContent`). What remains is the shape of the read, and it is a
+permanent consequence of the storage rather than a gap:
+
+* A string tensor's storage is an array of C++ `std::string` objects. There is
+  no Rust type with that layout, so `Value::try_view::<T>()` refuses
+  `ElementType::String` for every `T` — `GetTensorMutableData` documents string
+  tensors as unsupported and then does **not** enforce it (the guard is
+  commented out in the runtime), so the refusal has to happen in Rust.
+* `try_strings` therefore returns `Vec<String>` — **owned, copied** data. That
+  is what the C API itself offers: `GetStringTensorContent` copies into a buffer
+  the caller supplies. A borrowed view is not a missing feature; it has no sound
+  spelling.
+* `TensorElement` is deliberately not implemented for any string type, and must
+  not be. Its contract is about byte layout, which no string type can satisfy
+  here.
+
+Consequently a string tensor is never mutable in place (`try_view_mut` refuses
+it) and can never be supplied to `Session::run_into` as a pre-allocated output
+buffer — not by a rule written for strings, but because its storage belongs to
+the runtime's allocator, which both restrictions already exclude.
 
 ### Overridable initializers are unreachable
 
