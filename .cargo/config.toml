@@ -36,3 +36,13 @@
 # cargo 1.96.0 behaviour -- see .scripts/68-B_test_default_env.out.txt.
 [env]
 ORT_DYLIB_PATH = { value = "third_party/runtime/onnxruntime-win-x64-1.28.0/lib/onnxruntime.dll", relative = true, force = false }
+
+# Build output goes to a fixed absolute path rather than ./target.
+#
+# NOTE: this is a MACHINE-SPECIFIC absolute path in a tracked file. On another
+# machine cargo will silently create C:\temp\onnx\target there too, which is
+# surprising rather than broken. If that matters, delete this block and set
+# CARGO_TARGET_DIR in your environment, or put it in ~/.cargo/config.toml
+# instead, where it stays personal.
+[build]
+target-dir = "C:/temp/onnx/target"
