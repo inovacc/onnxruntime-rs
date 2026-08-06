@@ -1,6 +1,6 @@
 # Test fixtures
 
-<!-- rev:002 (RFC 3339) 2026-08-06T07:52:11Z -->
+<!-- rev:003 (RFC 3339) 2026-08-06T13:58:49Z -->
 
 Everything here is **vendored, not referenced**. The default build of this
 workspace does not need the `third_party/onnxruntime` submodule (Plan 1 made it
@@ -23,6 +23,7 @@ Upstream: <https://github.com/microsoft/onnxruntime>, pinned by the submodule at
 | `test_voice_commands/test_data_set_0/input_0.pb` | …`/test_voice_commands/test_data_set_0/input_0.pb` | 41 | `24BF01B4D0D5450E` |
 | `test_voice_commands/test_data_set_0/output_0.pb` | …`/test_voice_commands/test_data_set_0/output_0.pb` | 121 | `4D99993B6616C512` |
 | `abs_0d_input.onnx` | `onnxruntime/test/testdata/abs_0d_input.onnx` | 189 | `6BA6EB1E7E14E9BF` |
+| `phi35_vision_layernorm_fp16.onnx` | `onnxruntime/test/python/transformers/test_data/models/phi-3.5-v-instruct-vision-layernorm.onnx` | 459 | `E764C0AF77047582` |
 
 `mnist_5.jpg`, `mushroom.png` and `upsample.onnx` predate this work and belong
 to `tests/integration_tests.rs`; they are not covered by the table above.
@@ -107,3 +108,51 @@ path from `SessionGet{Input,Output}TypeInfo`, so proving it needed a real model.
 Chosen from upstream's 874 test models by scanning for a `TensorShapeProto` with
 zero `dim` entries; it is the smallest such model that is also a plain
 single-op inference graph.
+
+### `phi35_vision_layernorm_fp16.onnx` — the FLOAT16 graph
+
+The one fixture here whose arithmetic is **FLOAT16 in and FLOAT16 out**, which is
+what `tests/float16_model.rs` exists to exercise. 78 of the candidate tensors
+surveyed in the submodule are FLOAT16 — including all three GQA fixtures — so
+this is the element type the decoding work is gated on, not a corner case.
+
+| | Name | Element type | Shape |
+|---|---|---|---|
+| input 0 | `onnx::ReduceMean_0` | `FLOAT16` | `[1, 2, 20]` |
+| output 0 | `15` | `FLOAT16` | `[1, 2, 20]` |
+
+The names are ugly because this is an unmodified slice of a PyTorch export;
+`tests/float16_model.rs` asserts them verbatim rather than tidying them.
+
+One `LayerNormalization` node (opset 14, `ai.onnx` domain only) plus two
+`Constant` nodes holding its `scale` and `bias`. Both constants are
+`FLOAT16[20]` with every element `0x3C00` — all ones — and `epsilon` is `1e-5`.
+There is **no `axis` attribute**, so the default `-1` applies and the two rows of
+twenty normalise independently. Every one of those facts is re-read from the
+file's bytes by `float16_model::the_fixture_is_the_graph_this_test_thinks_it_is`,
+so the test cannot drift away from the fixture.
+
+Selected by scanning all 874 `.onnx` files in the submodule for a FLOAT16 or
+BFLOAT16 graph input or output (**186 models**), applying a conservative screen —
+no external-data initializers, no node outside the `ai.onnx` domain, every fed
+input carrying a declared shape (**161 survivors**; all 25 rejections were
+non-standard op domains) — then actually running 35 of the survivors. This one
+was picked because it is a slice of a real shipped model (Microsoft's
+Phi-3.5-vision-instruct, exported by `onnxruntime.transformers` 1.20.1), because
+its arithmetic is genuinely FLOAT16 rather than a `Cast` sandwich around `f32`
+work, and because both dimensions are static with no initializers at all.
+
+The screen is a proxy and was not left as one: the three GQA fixtures it excludes
+were loaded directly and **all three load successfully on the CPU execution
+provider**. They were passed over because they are 9.5–23 MB — against 257 KB for
+the largest fixture here — and because feeding one requires the full
+`GroupQueryAttention` calling convention (KV caches, `position_ids`, rank-0
+`INT32` `seqlens_k`/`total_sequence_length`), which belongs to a later Tier-2
+task rather than to this one.
+
+**There is no expected-output data for it** — its directory contains no
+`test_data_set_*`, checked rather than assumed. The numeric oracle is therefore
+the operator's own definition recomputed in `f32` from the same input, using the
+constants above, against ONNX Runtime's `MLFloat16` CPU kernel
+(`onnxruntime/core/providers/cpu/nn/layer_norm_impl.cc:145`-`:181`). No expected
+output is invented anywhere.
