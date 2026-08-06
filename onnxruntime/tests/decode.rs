@@ -439,10 +439,15 @@ fn each_step_carries_the_previous_cache_forward_unchanged() {
     for step in 1..ACCEPTED_STEPS {
         let outputs = decode_step(&session, &ids, &previous).unwrap();
 
-        for (past_name, present_name) in PRESENT.iter().zip(PRESENT.iter()) {
-            // `previous.get(past_name)` is literally the tensor that was just
-            // fed in as this layer's `past_N`.
-            let past = previous.get(past_name).unwrap();
+        // Both sides are `PRESENT` names, and that is not a copy-paste slip: the
+        // tensor fed in as this step's `past_N` IS the previous step's
+        // `present_N`, so it is looked up in `previous` under the name it was
+        // produced under. Changing the left side to `PAST` would look like the
+        // fix and would in fact break the test — `previous` is an `Outputs`, and
+        // a model's outputs are named `present_N`; there is no `past_N` key in
+        // it to find.
+        for (name_it_was_produced_under, present_name) in PRESENT.iter().zip(PRESENT.iter()) {
+            let past = previous.get(name_it_was_produced_under).unwrap();
             let present = outputs.get(present_name).unwrap();
             assert!(
                 prefix_is_carried_forward(past, present),
@@ -617,7 +622,12 @@ fn eight_steps_is_this_fixtures_ceiling() {
 /// the failure is worth pinning precisely:
 ///
 /// * the **bind succeeds**. Both names are declared, and both declare their
-///   sequence axis as dynamic, so nothing checkable is wrong at bind time.
+///   sequence axis as dynamic, so nothing checkable is wrong at bind time. That
+///   is now a statement about a check that really runs: since the Plan 3 final
+///   review `bind_input_output` applies `run_into`'s full element-type and
+///   concrete-dimension validation, and this buffer passes it — the only
+///   disagreement is on the one axis the model declares dynamic, which neither
+///   entry point can check ahead of a run.
 /// * the **run fails**, inside `Concat`, because the pre-allocated output has the
 ///   *past* extent while the computed output has the *present* one.
 ///
@@ -682,6 +692,13 @@ fn io_binding_aliasing_cannot_drive_a_growing_cache() {
 /// back the very tensors it produced, with nothing copied. For *this* fixture the
 /// plain `run` path is therefore the better one, and that is a statement about
 /// growing caches, not about `IoBinding`.
+///
+/// Filed as `docs/BACKLOG.md` **BL-022**, which records the part that is not
+/// obvious: an `into_values()` on [`BoundOutputs`] would close this for an
+/// output bound with `bind_output_to_device` (the runtime owns that tensor) and
+/// would be a **use-after-free** for one bound with `bind_output` (the returned
+/// `OrtValue` points into a buffer the binding owns). The borrow this test works
+/// around is not an oversight.
 ///
 /// [`IoBinding::bind_output_to_device`]: onnxruntime::io_binding::IoBinding::bind_output_to_device
 /// [`IoBinding::bind_input`]: onnxruntime::io_binding::IoBinding::bind_input

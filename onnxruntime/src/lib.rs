@@ -145,6 +145,13 @@ macro_rules! extern_system_fn {
     ($(#[$meta:meta])* $vis:vis unsafe fn $($tt:tt)*) => ($(#[$meta])* $vis unsafe extern "C" fn $($tt)*);
 }
 
+/// The crate's shared test instrument: an `OrtAllocator` that counts.
+///
+/// `#[cfg(test)]`, `pub(crate)`, and deliberately not public -- see the module
+/// documentation for why the third copy, in `tests/contract_probes.rs`, cannot
+/// use it.
+#[cfg(test)]
+pub(crate) mod counting_allocator;
 pub mod download;
 pub mod environment;
 pub mod error;
@@ -1195,7 +1202,19 @@ impl From<Bf16> for f32 {
 //    `Float16_t::FromBits` is `constexpr`/`noexcept` and performs no validation
 //    at all (onnxruntime_cxx_api.h:307), and a FLOAT16 tensor's bytes come from
 //    model files, execution providers and custom ops that nothing checks.
-//    Pinned exhaustively by `float16_tests::every_f16_bit_pattern_round_trips`.
+//
+//    **This clause is STRUCTURAL and cannot be tested at run time**, so the
+//    argument in the paragraph above is the evidence for it -- not a test. A
+//    niche is invisible to any assertion a test could make: `NonZeroU16` is also
+//    size 2 and alignment 2, and a `#[repr(transparent)]` wrapper carrying one
+//    would satisfy every runtime check `Value::try_view` performs while being
+//    instant UB to view bytes as. What `float16_tests::every_f16_bit_pattern_round_trips`
+//    adds is the *reachability* half -- every one of the 65 536 patterns goes in
+//    through the only constructor and comes back unchanged, so nothing is
+//    normalised or rejected on the way -- which corroborates this clause without
+//    establishing it. `tests/ui/f16_niche_wrapper.rs` covers the remaining
+//    ground it can: the safe route to writing a niche-carrying impl is closed by
+//    `TensorElement` being an `unsafe trait`.
 unsafe impl TensorElement for F16 {
     const ELEMENT_TYPE: ElementType = ElementType::Float16;
 }
@@ -1224,9 +1243,14 @@ impl TypeToTensorElementDataType for F16 {
 // `#[repr(transparent)]` over `u16` with a private field and no niche, so every
 // one of the 65 536 patterns the runtime can place in a BFLOAT16 buffer is a
 // valid `Bf16`. Alignment is inferred rather than cited here too, and mitigated
-// the same way (src/value.rs:571-576). Pinned
-// by `float16_tests::bf16_is_two_bytes_with_alignment_two` and
-// `float16_tests::every_bf16_bit_pattern_round_trips`.
+// the same way (src/value.rs:571-576).
+//
+// The same division of evidence applies: `float16_tests::bf16_is_two_bytes_with_alignment_two`
+// pins the size and alignment clauses, while the no-niche clause is structural
+// and untestable at run time -- this comment is its evidence.
+// `float16_tests::every_bf16_bit_pattern_round_trips` corroborates it by showing
+// every pattern is representable and reachable through the only constructor; it
+// does not, and could not, detect a niche.
 unsafe impl TensorElement for Bf16 {
     const ELEMENT_TYPE: ElementType = ElementType::Bfloat16;
 }
@@ -1669,18 +1693,47 @@ mod float16_tests {
 
     // -- Clause 3: every bit pattern valid -----------------------------------
 
-    /// The clause that carries the whole soundness argument.
+    /// Every one of the 65 536 patterns is **representable** as an `F16` and
+    /// **reachable** through the only constructor there is.
     ///
-    /// The `unsafe` [`TensorElement`] contract requires **every** bit pattern the
-    /// runtime can place in a FLOAT16 buffer to be a valid `F16`. ORT's
-    /// `Float16Impl` is a bare `uint16_t val` (`onnxruntime_float16.h:83`) and
-    /// `Float16_t::FromBits` is `constexpr`, `noexcept` and does no validation
-    /// whatsoever (`onnxruntime_cxx_api.h:307`) -- so all 65 536 patterns are
-    /// producible, including every NaN payload and every trap-representation-free
-    /// bit soup a model file can carry.
+    /// # What this does prove
     ///
-    /// All 65 536, not a sample: the contract says *every*, and a sampled test
-    /// would be evidence for a weaker claim than the one the `unsafe impl` makes.
+    /// The `unsafe` [`TensorElement`] contract requires every bit pattern the
+    /// runtime can place in a FLOAT16 buffer to be a valid `F16`. This walks the
+    /// producible set from the other end: ORT's `Float16Impl` is a bare
+    /// `uint16_t val` (`onnxruntime_float16.h:83`) and `Float16_t::FromBits` is
+    /// `constexpr`, `noexcept` and does no validation whatsoever
+    /// (`onnxruntime_cxx_api.h:307`), so all 65 536 patterns are producible --
+    /// including every NaN payload and every bit soup a model file can carry --
+    /// and this loop constructs each of them through
+    /// [`F16::from_bits`], the crate's only door in, and gets it back unchanged.
+    /// That corroborates the ORT-side half of the argument: the set the runtime
+    /// can produce and the set this type accepts are the same set, and no
+    /// pattern is silently normalised on the way through.
+    ///
+    /// All 65 536, not a sample. A sampled version would be evidence for a
+    /// weaker claim than the one being made.
+    ///
+    /// # What it does NOT prove, and cannot
+    ///
+    /// **It is not the clause that carries the soundness argument, and it is
+    /// close to a tautology.** `from_bits(b).to_bits() == b` cannot fail for
+    /// *any* `#[repr(transparent)]` newtype over `u16` with a total safe
+    /// constructor -- including a wrong one. **No runtime test can detect a
+    /// niche.** `struct Bad(NonZeroU16)` is also size 2 and alignment 2, and a
+    /// loop like this one over `Bad` would be impossible to write only because
+    /// `Bad`'s constructor is partial; a wrapper with a niche *and* a total
+    /// constructor would pass a test of this shape while being unsound to
+    /// transmute bytes into.
+    ///
+    /// The no-niche property is **structural**: `F16` wraps a `u16` in a private
+    /// field, adds no invariant, and `u16` has no niche, so `F16` has none. That
+    /// is a fact about the type's definition, checkable by reading it and by
+    /// nothing at run time. The evidence for the third clause of the `# Safety`
+    /// contract is therefore the SAFETY comment on the `unsafe impl` itself, not
+    /// this test. `tests/ui/f16_niche_wrapper.rs` says the same thing from the
+    /// other side: it shows the *safe* route to the mistake is closed, and says
+    /// in as many words that it does not prove the compiler rejects the niche.
     #[test]
     fn every_f16_bit_pattern_round_trips() {
         for bits in 0u16..=u16::MAX {

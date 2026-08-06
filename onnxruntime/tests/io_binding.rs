@@ -38,7 +38,7 @@
 use std::path::{Path, PathBuf};
 
 use onnxruntime::{
-    LoggingLevel, OrtApiError, OrtError, RunOptions, Value, environment::Environment,
+    ElementType, LoggingLevel, OrtApiError, OrtError, RunOptions, Value, environment::Environment,
     session::Session,
 };
 
@@ -867,37 +867,115 @@ fn a_runtime_allocated_buffer_is_refused_as_a_bound_output() {
     assert_eq!(outputs[0].try_view::<f32>().unwrap()[[]], 2.0);
 }
 
-/// A bound output of the wrong shape is rejected by the runtime, mid-run.
+/// A bound output of the wrong shape is refused **before** the run, with the
+/// same error `Session::run_into` would have given.
 ///
 /// Exact-shape output reuse is the same rule `Session::run_into` documents, and
-/// `IoBinding` does not soften it. It surfaces here as `RunWithBinding` rather
-/// than as a pre-run check, because this crate does no shape validation on the
-/// binding path — the runtime's message names the output and both shapes.
+/// `IoBinding` does not soften it — nor, since the Plan 3 final review, does it
+/// diagnose it differently. This used to reach the runtime and come back as an
+/// opaque `RunWithBinding`, while the identical mistake through `run_into`
+/// produced a named `OutputShapeMismatch` carrying both shapes. Two rigours for
+/// one capability; the check now lives in one function that both paths call
+/// (`session::check_preallocated_output`).
+///
+/// The assertion is on the *named* error and on both shapes, which is strictly
+/// more than the old form asserted (an ORT status code and a substring).
 #[test]
-fn a_bound_output_of_the_wrong_shape_is_rejected() {
+fn a_bound_output_of_the_wrong_shape_is_refused_before_the_run() {
     let environment = environment("io_binding_shape");
     let session = session(&environment, voice_model());
+
+    // What the model actually declares, read from the session rather than
+    // assumed — the error must report exactly this.
+    let declared = session
+        .outputs
+        .iter()
+        .find(|o| o.name == "dense_1")
+        .expect("the voice model declares dense_1")
+        .dimensions
+        .clone();
 
     let mut binding = session.io_binding().unwrap();
     binding
         .bind_input("input_1", Value::from_vec(INPUT.to_vec(), [1, 6]).unwrap())
         .unwrap();
-    binding
-        .bind_output(
-            "dense_1",
-            Value::from_vec(vec![0.0_f32; 64], [1, 64]).unwrap(),
-        )
-        .unwrap();
 
+    match binding.bind_output(
+        "dense_1",
+        Value::from_vec(vec![0.0_f32; 64], [1, 64]).unwrap(),
+    ) {
+        Err(OrtError::OutputShapeMismatch {
+            name,
+            actual,
+            expected,
+        }) => {
+            assert_eq!(name, "dense_1");
+            assert_eq!(actual, vec![1, 64]);
+            assert_eq!(expected, declared);
+        }
+        other => panic!(
+            "expected OutputShapeMismatch, got {:?}",
+            other.map(|()| "Ok")
+        ),
+    }
+
+    // The refusal is a refusal, not a silent no-op: nothing was bound, so the
+    // binding still has no output and the runtime says so.
     match binding.run() {
         Err(OrtError::RunWithBinding(OrtApiError::Status { code, msg })) => {
             assert_eq!(code, 2, "ORT_INVALID_ARGUMENT");
             assert!(
-                msg.contains("dense_1"),
-                "the message must name the output: {msg}"
+                msg.contains("At least one output should be requested"),
+                "the failed bind must not have bound anything: {msg}"
             );
         }
         other => panic!("expected a rejection, got {:?}", other.map(|_| "Ok")),
+    }
+}
+
+/// A bound output of the wrong *element type* is refused before the run too, and
+/// the type is reported before the shape.
+///
+/// The companion to the test above: `check_preallocated_output` checks the
+/// element type first, because a buffer of the wrong type is wrong whatever its
+/// shape. `dense_1` is `FLOAT`; this hands it an `f64` buffer whose shape is
+/// *also* wrong, and requires the report to name the type — which is what pins
+/// the ordering rather than merely the existence of the check.
+#[test]
+fn a_bound_output_of_the_wrong_element_type_is_refused_before_the_run() {
+    let environment = environment("io_binding_type");
+    let session = session(&environment, voice_model());
+
+    let declared = session
+        .outputs
+        .iter()
+        .find(|o| o.name == "dense_1")
+        .expect("the voice model declares dense_1")
+        .output_type;
+    assert_eq!(
+        declared,
+        ElementType::Float,
+        "the fixture's own declaration"
+    );
+
+    let mut binding = session.io_binding().unwrap();
+    match binding.bind_output(
+        "dense_1",
+        Value::from_vec(vec![0.0_f64; 64], [1, 64]).unwrap(),
+    ) {
+        Err(OrtError::OutputTypeMismatch {
+            name,
+            actual,
+            expected,
+        }) => {
+            assert_eq!(name, "dense_1");
+            assert_eq!(actual, ElementType::Double);
+            assert_eq!(expected, ElementType::Float);
+        }
+        other => panic!(
+            "expected OutputTypeMismatch, got {:?}",
+            other.map(|()| "Ok")
+        ),
     }
 }
 

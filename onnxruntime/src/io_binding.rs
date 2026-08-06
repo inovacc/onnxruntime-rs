@@ -58,24 +58,32 @@
 //!
 //! # Threading
 //!
-//! `IoBinding` is neither `Send` nor `Sync`, and both halves are deliberate.
+//! `IoBinding` is neither `Send` nor `Sync`, and neither is asserted anywhere.
 //!
-//! **Not `Sync`, and that half has a citation.** `RunWithBinding` is declared
-//! `_In_ const OrtIoBinding*` (`onnxruntime_c_api.h`), and that `const` is a
-//! misdescription: the run reaches the binding's `outputs_` through the
+//! **Both fall out automatically, and neither needed a decision.** The type
+//! holds a `NonNull<OrtIoBinding>` and a `Vec<Retained>` of [`Value`]s. Raw
+//! pointers are neither `Send` nor `Sync`, and `Value` deliberately opts out of
+//! both (`value.rs`, "Thread safety"), so the compiler declines to derive either
+//! auto trait for this struct. There is no `unsafe impl` here to justify —
+//! the interesting direction would be *adding* one, and this module does not.
+//!
+//! **What does rest on a citation is a different claim: that
+//! [`run`](IoBinding::run) must take `&mut self`.** `RunWithBinding` is declared
+//! `_In_ const OrtIoBinding*` (`onnxruntime_c_api.h`), which reads as "a run
+//! does not modify the binding" and would have permitted `&self`. That `const`
+//! is a misdescription: the run reaches the binding's `outputs_` through the
 //! *non-const* `IOBinding::GetOutputs()` overload (`IOBinding.h:79`,
 //! `inference_session.cc`) and assigns the results into it. A run mutates the
-//! binding, which is why [`run`](IoBinding::run) takes `&mut self` rather than
-//! `&self` even though the C signature would have allowed the latter.
+//! binding, so `&mut self` is what describes it — and that, not `!Sync`, is why
+//! a [`BoundOutputs`] from one run cannot be alive across the next.
 //!
-//! **Not `Send`, and that half is a conservative inference, not a cited
-//! guarantee.** Nothing in the C API headers says an `OrtIoBinding` may not
-//! move between threads, and nothing says it may. The binding retains
-//! [`Value`]s, and `Value` itself is deliberately neither `Send` nor `Sync` for
-//! exactly that reason (`value.rs`, "Thread safety"); asserting `Send` here
-//! would assert on `Value`'s behalf something `Value` declines to assert. Adding
-//! an auto trait later is a backwards-compatible change and removing one is not,
-//! so it stays off.
+//! These two used to be written as one point, with the `RunWithBinding`
+//! citation offered as the evidence for `!Sync`. It is not: `!Sync` follows from
+//! the field types with no argument at all, while the citation is doing real
+//! work for the signature of `run`.
+//!
+//! Adding an auto trait later is a backwards-compatible change and removing one
+//! is not, so nothing here is opted into on inference.
 
 use std::{
     ffi::{CString, c_void},
@@ -90,11 +98,28 @@ use tracing::error;
 use onnxruntime_sys as sys;
 
 use crate::{
-    AllocatorType, MemType, Value, api,
+    AllocatorType, ElementType, MemType, Value, api,
     error::{OrtApiError, OrtError, Result, status_to_result},
     memory::MemoryInfo,
     run_options::RunOptions,
+    session::check_preallocated_output,
 };
+
+/// As much of one of the model's declared outputs as the binding path needs.
+///
+/// Copied out of the session at construction, for the same reason the input
+/// names are: so a caller's mistake is reported here, naming the model's own
+/// declaration, rather than by the runtime in the middle of a run.
+///
+/// It carries the element type and the declared dimensions -- not just the name
+/// -- because [`IoBinding::bind_output`] applies the *same* pre-run check
+/// [`Session::run_into`](crate::session::Session::run_into) applies, through the
+/// same function, and that check needs the declaration to compare against.
+pub(crate) struct DeclaredOutput {
+    pub(crate) name: String,
+    pub(crate) element_type: ElementType,
+    pub(crate) dimensions: Vec<Option<u32>>,
+}
 
 /// Which half of a binding a retained [`Value`] is serving.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -189,8 +214,9 @@ pub struct IoBinding<'s> {
     /// misspelled bind is [`OrtError::UnknownInputName`] naming the real ones
     /// rather than whatever the runtime makes of it.
     model_inputs: Vec<String>,
-    /// The model's output names, for the same reason.
-    model_outputs: Vec<String>,
+    /// The model's declared outputs, for the same reason -- plus their element
+    /// types and dimensions, which [`check_output`](Self::check_output) needs.
+    model_outputs: Vec<DeclaredOutput>,
     /// A default `OrtRunOptions`, so [`run`](Self::run) never hands
     /// `RunWithBinding` a null one.
     ///
@@ -206,9 +232,18 @@ pub struct IoBinding<'s> {
     /// Every tensor ONNX Runtime is pointing at, kept alive for as long as it is
     /// bound.
     ///
-    /// Declared *after* `ptr` so that field-drop order runs it after [`Drop`]'s
-    /// `ReleaseIoBinding` -- the runtime must stop referring to these buffers
-    /// before they are freed.
+    /// These buffers must not be freed until the runtime has stopped referring
+    /// to them, i.e. not until [`Drop`]'s `ReleaseIoBinding` has run. **What
+    /// guarantees that is the `Drop` impl, not this field's position.** Rust
+    /// runs `Drop::drop` for the struct *first* and only then the drop glue of
+    /// each field, in declaration order -- so `ReleaseIoBinding` precedes this
+    /// `Vec`'s drop however the fields are arranged. (Declaration order relative
+    /// to `ptr` could not matter in any case: `ptr` is a `NonNull` and has no
+    /// drop glue at all.)
+    ///
+    /// Recorded this way because the comment that used to sit here derived the
+    /// right conclusion from a wrong premise, and a future maintainer could have
+    /// reordered these fields on the strength of it.
     retained: Vec<Retained>,
     /// The borrow of the session. `IOBinding` holds `const SessionState&` with
     /// no refcount (`IOBinding.h:101`), so this is what makes outliving it a
@@ -232,7 +267,7 @@ impl<'s> IoBinding<'s> {
         session_ptr: *mut sys::OrtSession,
         allocator_ptr: *mut sys::OrtAllocator,
         model_inputs: Vec<String>,
-        model_outputs: Vec<String>,
+        model_outputs: Vec<DeclaredOutput>,
     ) -> Result<Self> {
         let api = api()?;
         let default_options = RunOptions::new()?;
@@ -330,8 +365,28 @@ impl<'s> IoBinding<'s> {
     /// fresh one, which makes it the `IoBinding` form of output reuse. The same
     /// exact-shape rule applies as for
     /// [`Session::run_into`](crate::session::Session::run_into): a correctly
-    /// shaped buffer is written into in place and any other shape is rejected by
-    /// the runtime mid-run, reported as [`OrtError::RunWithBinding`].
+    /// shaped buffer is written into in place and any other shape is refused.
+    ///
+    /// # The same checks `run_into` makes, made here
+    ///
+    /// Element type, rank and every **concrete** declared dimension are checked
+    /// against the model *before* the binding is made, by the same function
+    /// `run_into` calls
+    /// ([`check_preallocated_output`](crate::session::check_preallocated_output)),
+    /// and reported the same way: [`OrtError::OutputTypeMismatch`] /
+    /// [`OrtError::OutputShapeMismatch`] naming the output and both shapes.
+    ///
+    /// That is a change from the shape this method first shipped in, where only
+    /// the ownership rule below was applied here and everything else was left
+    /// to the runtime to reject mid-run. One user error deserves one diagnosis
+    /// whichever entry point it arrives through.
+    ///
+    /// It is sound to check at *bind* time because everything compared is the
+    /// model's own declaration, fixed when the graph file was loaded. A
+    /// **dynamic** dimension is still not checkable here -- the model declares
+    /// nothing for it and the extent is decided by inputs of a run that has not
+    /// happened -- so a mismatch there is still reported by the runtime mid-run,
+    /// as [`OrtError::RunWithBinding`].
     ///
     /// # Only a buffer this crate allocated
     ///
@@ -360,14 +415,17 @@ impl<'s> IoBinding<'s> {
     /// # Errors
     ///
     /// * [`OrtError::UndeclaredOutput`] -- the model declares no such output.
+    /// * [`OrtError::OutputTypeMismatch`] -- the buffer's element type is not
+    ///   the one the model declares for this output.
+    /// * [`OrtError::OutputShapeMismatch`] -- the buffer's rank, or one of its
+    ///   concrete dimensions, is not the one the model declares.
     /// * [`OrtError::CStringNulError`] -- `name` contains an interior NUL.
     /// * [`OrtError::RuntimeOwnedOutputBuffer`] -- the buffer belongs to an
     ///   earlier inference output rather than to this crate.
     /// * [`OrtError::BindOutput`] -- the runtime rejected the binding. Every
     ///   output binding is cleared when that happens.
     pub fn bind_output(&mut self, name: &str, value: Value) -> Result<()> {
-        self.check_output_name(name)?;
-        self.check_output_buffer(name, &value)?;
+        self.check_output(name, &value)?;
         let c_name = CString::new(name)?;
 
         // SAFETY: as in `bind_input`, for `BindOutput`, whose parameters have the
@@ -436,8 +494,7 @@ impl<'s> IoBinding<'s> {
         value: Value,
     ) -> Result<()> {
         self.check_input_name(input_name)?;
-        self.check_output_name(output_name)?;
-        self.check_output_buffer(output_name, &value)?;
+        self.check_output(output_name, &value)?;
         let c_input = CString::new(input_name)?;
         let c_output = CString::new(output_name)?;
 
@@ -461,12 +518,27 @@ impl<'s> IoBinding<'s> {
         self.retain(Some(input_name.to_owned()), None, value);
 
         let bound = self.retained.last().expect("just retained").value.as_ptr();
-        // SAFETY: as in `bind_output`. `bound` is the `OrtValue` owned by the
-        // `Value` that `self.retained` now holds, so it is alive for this call
-        // and for as long as it stays bound.
+        // SAFETY: deliberately NOT "as in `bind_output`" -- the ownership story
+        // here is different, and saying they are the same would import an
+        // argument that does not hold. In `bind_output` the tensor is a local
+        // `Value` that has not been retained yet, so the failure path drops it
+        // and the runtime is holding no reference to it. Here the tensor was
+        // moved into `self.retained` on the line above, *already bound as an
+        // input*, and `bound` is a borrowed pointer to the `OrtValue` that
+        // retained `Value` owns.
+        //
+        // The invariants this call actually needs: `self.ptr` is the live
+        // `OrtIoBinding` this type owns; `c_output` is NUL-terminated and alive
+        // across the call; `bound` is alive for the call and for as long as it
+        // stays bound, because `self.retained` owns it and `&mut self` means
+        // nothing can remove it meanwhile. On the failure path below the tensor
+        // is NOT dropped -- it stays retained and stays bound as an input, which
+        // is the state the runtime is genuinely in.
         let status =
             unsafe { api.BindOutput.unwrap()(self.ptr.as_ptr(), c_output.as_ptr(), bound) };
-        // SAFETY: as in `bind_input`.
+        // SAFETY: as in `bind_input`, for the status `BindOutput` just returned:
+        // null or an `OrtStatus` this process owns and has not released, not
+        // used again after ownership transfers here.
         if let Err(source) = unsafe { status_to_result(status) } {
             self.clear_outputs();
             return Err(OrtError::BindOutput {
@@ -764,24 +836,28 @@ impl<'s> IoBinding<'s> {
 
         // "If `binding_ptr` has no bound outputs, zero is returned, no memory
         // allocation is performed and buffer and lengths are set to nullptr"
-        // (`bindings.rs:2530`; `onnxruntime_c_api.cc:1294-1299`). Freeing a null
-        // through `AllocatorFree` is not something the C API sanctions, so this
-        // returns before the guard is built rather than after -- the same shape
-        // the C++ wrapper uses (`onnxruntime_cxx_inline.h:427-429`).
+        // (`bindings.rs:2530`; `onnxruntime_c_api.cc:1294-1299`). Nothing was
+        // allocated, so there is nothing to guard -- the same shape the C++
+        // wrapper uses (`onnxruntime_cxx_inline.h:427-429`).
         if count == 0 {
             return Ok(Vec::new());
         }
-        if buffer.is_null() || lengths.is_null() {
-            return Err(OrtError::PointerShouldNotBeNull(
-                "bound output names".to_owned(),
-            ));
-        }
 
+        // The guard is built FIRST, before either pointer is inspected. With
+        // `count > 0` the runtime allocated both buffers, and a null-check that
+        // returned before this point would leak the other one if exactly one of
+        // them were null. That is unreachable in ONNX Runtime 1.28.0 -- the two
+        // allocations are unconditional once `count > 0` -- but "unreachable"
+        // is a property of an implementation this crate does not own, and the
+        // correct order costs nothing.
+        //
         // SAFETY: `buffer` and `lengths` are the two buffers
-        // `GetBoundOutputNames` just allocated through `self.allocator`, both
-        // non-null, and nothing has freed them. Ownership transfers to the guard,
-        // which frees each exactly once with that same allocator -- including on
-        // the `?` paths below.
+        // `GetBoundOutputNames` just allocated through `self.allocator`, and
+        // nothing has freed them. `AllocatedPair` accepts null for either --
+        // it skips a null rather than passing it to `AllocatorFree`, which the
+        // C API does not sanction. Ownership transfers to the guard, which frees
+        // each non-null one exactly once with that same allocator, including on
+        // every `?` path below.
         let guard = unsafe {
             AllocatedPair::new(
                 buffer.cast::<c_void>(),
@@ -789,6 +865,13 @@ impl<'s> IoBinding<'s> {
                 self.allocator,
             )
         };
+
+        if buffer.is_null() || lengths.is_null() {
+            // `guard` is alive here and frees whichever of the two is not null.
+            return Err(OrtError::PointerShouldNotBeNull(
+                "bound output names".to_owned(),
+            ));
+        }
 
         let mut names = Vec::with_capacity(count);
         let mut offset = 0_usize;
@@ -831,10 +914,31 @@ impl<'s> IoBinding<'s> {
     /// an entry twice is a double free. [`AllocatedValueArray`] does both, once,
     /// in that order, on every path.
     ///
-    /// Each entry is an independent `OrtValue` object holding a *copy* of the
-    /// binding's own (`onnxruntime_c_api.cc:1354-1364`,
-    /// `std::make_unique<OrtValue>(out_value)`), so releasing it does not
-    /// disturb the binding's.
+    /// # The premise, and where it comes from
+    ///
+    /// Releasing each entry is only safe if each entry is an **independent**
+    /// `OrtValue` object rather than a second handle on the binding's own; if it
+    /// were the latter, the per-entry `ReleaseValue` above would be a double
+    /// free of the tensor still bound. The evidence for independence is
+    /// `std::make_unique<OrtValue>(out_value)` at
+    /// `onnxruntime_c_api.cc:1354-1364` -- a copy-construction into a fresh
+    /// allocation, whose `ReleaseValue` therefore cannot disturb the binding's.
+    ///
+    /// **That is INFERRED from the vendored source, not measured against the
+    /// shipped DLL.** T2-00 established that `third_party/runtime/`
+    /// (`onnxruntime-win-x64-1.28.0`, the library this crate actually loads) has
+    /// never been diffed against `third_party/onnxruntime` at `da9b5e3` (the
+    /// checkout those line numbers refer to), so the two agreeing is an
+    /// assumption of matching versions rather than an observation. Both claim
+    /// 1.28.0.
+    ///
+    /// It is worth stating plainly because the consequence of it being wrong is
+    /// a double free rather than a wrong answer. Measuring it is possible --
+    /// substitute a counting allocator and compare `OrtValue` addresses against
+    /// the binding's own across a run -- and is not done here; the closest
+    /// existing evidence is `tests::the_bookkeeping_arrays_are_freed_across_a_thousand_runs`,
+    /// which shows a thousand runs of allocate-and-free stay balanced and shows
+    /// nothing about the `OrtValue`s inside the array.
     fn bound_output_values(&self) -> Result<Vec<Value>> {
         let api = api()?;
 
@@ -958,32 +1062,41 @@ impl<'s> IoBinding<'s> {
         }
     }
 
-    fn check_output_name(&self, name: &str) -> Result<()> {
-        if self.model_outputs.iter().any(|n| n == name) {
-            Ok(())
-        } else {
-            Err(OrtError::UndeclaredOutput {
+    /// Resolves `name` to the model's declaration of that output.
+    fn check_output_name(&self, name: &str) -> Result<&DeclaredOutput> {
+        self.model_outputs
+            .iter()
+            .find(|declared| declared.name == name)
+            .ok_or_else(|| OrtError::UndeclaredOutput {
                 name: name.to_owned(),
-                available: self.model_outputs.clone(),
+                available: self
+                    .model_outputs
+                    .iter()
+                    .map(|declared| declared.name.clone())
+                    .collect(),
             })
-        }
     }
 
-    /// The same rule `Session::run_into` applies to a pre-allocated output
-    /// buffer, applied on this path too.
+    /// Every rule `Session::run_into` applies to a caller-supplied output
+    /// buffer, applied on this path too -- element type, rank, every concrete
+    /// dimension, and only then buffer ownership.
     ///
-    /// Checked **after** the name, deliberately: a tensor supplied under a name
-    /// the model does not declare is wrong for a more basic reason, and
-    /// reporting "the runtime allocated this buffer" for it would name the less
-    /// wrong thing. Same ordering as `validate_preallocated_outputs`.
-    fn check_output_buffer(&self, name: &str, value: &Value) -> Result<()> {
-        if value.owns_its_buffer() {
-            Ok(())
-        } else {
-            Err(OrtError::RuntimeOwnedOutputBuffer {
-                name: name.to_owned(),
-            })
-        }
+    /// It is deliberately the *same function*
+    /// ([`check_preallocated_output`](crate::session::check_preallocated_output)),
+    /// not a second implementation of the same idea: the two entry points
+    /// previously disagreed about how much they checked, so one user error --
+    /// an output buffer of the wrong shape -- got a named
+    /// [`OrtError::OutputShapeMismatch`] through `run_into` and an opaque
+    /// mid-run [`OrtError::RunWithBinding`] through a binding. Two rigours for
+    /// one capability is worse than either rigour applied consistently.
+    ///
+    /// The name is resolved **first**, deliberately: a tensor supplied under a
+    /// name the model does not declare is wrong for a more basic reason, and
+    /// reporting a shape or an ownership problem for it would name the less
+    /// wrong thing.
+    fn check_output(&self, name: &str, value: &Value) -> Result<()> {
+        let declared = self.check_output_name(name)?;
+        check_preallocated_output(name, declared.element_type, &declared.dimensions, value)
     }
 }
 
@@ -1048,6 +1161,11 @@ impl Drop for IoBinding<'_> {
 /// (`onnxruntime_c_api.cc:1301`, `:1316`) and hands both back; either could be
 /// leaked by an early return between them. This frees both, once, on every path
 /// including unwind.
+///
+/// Either pointer may be **null**, and a null one is skipped rather than freed
+/// (`AllocatorFree(nullptr)` is not something the C API sanctions). That is what
+/// lets the caller construct the guard *before* it validates the pointers, which
+/// is the only ordering under which one null and one non-null cannot leak.
 struct AllocatedPair {
     first: *mut c_void,
     second: *mut c_void,
@@ -1057,8 +1175,8 @@ struct AllocatedPair {
 impl AllocatedPair {
     /// # Safety
     ///
-    /// `first` and `second` must be non-null buffers that `allocator` produced
-    /// and that nothing has freed, and `allocator` must outlive the guard.
+    /// Each of `first` and `second` must be null, or a buffer that `allocator`
+    /// produced and that nothing has freed; `allocator` must outlive the guard.
     /// Ownership transfers: the caller must not free either pointer.
     unsafe fn new(
         first: *mut c_void,
@@ -1083,10 +1201,16 @@ impl Drop for AllocatedPair {
             return;
         };
         for ptr in [self.first, self.second] {
+            if ptr.is_null() {
+                // `AllocatorFree(nullptr)` is not sanctioned by the C API, and a
+                // null here means the runtime allocated nothing to free.
+                continue;
+            }
             // SAFETY: `ptr` is one of the two buffers `self.allocator` produced,
-            // as this guard's constructor contract promised. The guard is not
-            // `Clone`, nothing else frees them, and `drop` runs exactly once --
-            // so each is freed exactly once, and nothing reads them afterwards.
+            // as this guard's constructor contract promised, and it is non-null.
+            // The guard is not `Clone`, nothing else frees them, and `drop` runs
+            // exactly once -- so each is freed exactly once, and nothing reads
+            // them afterwards.
             let status = unsafe { free(self.allocator, ptr) };
             // SAFETY: `status` is the value `AllocatorFree` just returned, so it is
             // null or an `OrtStatus` this process owns and has not released, and it
@@ -1201,6 +1325,15 @@ impl Drop for AllocatedValueArray {
 /// [`run`](IoBinding::run) -- would be reading memory that is being freed or
 /// rewritten. `run` takes `&mut self` and this borrows it, so neither compiles.
 ///
+/// The cost is that nothing here yields an **owned** [`Value`], so a decode loop
+/// built on an `IoBinding` has to copy an output it wants to carry forward,
+/// where the same loop on [`Session::run`](crate::session::Session::run) can
+/// move it. That is `docs/BACKLOG.md` **BL-022**, which also records why the
+/// obvious fix -- an `into_values()` -- is sound for an output bound with
+/// [`bind_output_to_device`](IoBinding::bind_output_to_device) and **not** sound
+/// for one bound with [`bind_output`](IoBinding::bind_output), where the
+/// returned `OrtValue` points into a buffer the *binding* owns.
+///
 /// # Example
 ///
 /// ```no_run
@@ -1306,150 +1439,23 @@ impl<'a> IntoIterator for &'a BoundOutputs<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        alloc::Layout,
-        ffi::c_void,
-        path::Path,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::path::Path;
 
     use test_log::test;
 
     use super::*;
-    use crate::{LoggingLevel, environment::Environment, session::Session};
+    use crate::{
+        LoggingLevel, counting_allocator::CountingAllocator, environment::Environment,
+        session::Session,
+    };
 
-    // -----------------------------------------------------------------------
-    // The instrument: an `OrtAllocator` that counts every block it hands out
-    // and every block it takes back.
-    //
-    // Substituted for the session's default allocator on a live `IoBinding`, it
-    // is the only way to see the two-level free from inside this crate: the
-    // arrays `GetBoundOutputNames` and `GetBoundOutputValues` allocate never
-    // reach Rust's allocator, so a `#[global_allocator]` counter cannot see
-    // them. This is the same instrument `tests/contract_probes.rs` uses, for
-    // the same reason.
-    // -----------------------------------------------------------------------
-
-    /// Bytes reserved ahead of every block so `Free` can rebuild the `Layout`.
-    ///
-    /// 64 rather than `size_of::<usize>()` so the pointer handed to ONNX Runtime
-    /// keeps 64-byte alignment, which is what its own CPU allocator provides.
-    const HEADER: usize = 64;
-
-    /// # Safety
-    ///
-    /// The returned pointer must be freed only by [`header_free`].
-    unsafe fn header_alloc(size: usize) -> *mut c_void {
-        let Ok(layout) = Layout::from_size_align(size + HEADER, HEADER) else {
-            return std::ptr::null_mut();
-        };
-        // SAFETY: `layout` has a non-zero size, because `HEADER` is 64.
-        let base = unsafe { std::alloc::alloc(layout) };
-        if base.is_null() {
-            return std::ptr::null_mut();
-        }
-        // SAFETY: `base` points at `size + HEADER` writable bytes aligned to 64,
-        // so the first `size_of::<usize>()` of them are a valid place for the
-        // length and `base + HEADER` is in bounds.
-        unsafe {
-            base.cast::<usize>().write(size);
-            base.add(HEADER).cast::<c_void>()
-        }
-    }
-
-    /// # Safety
-    ///
-    /// `p` must be null, or a pointer [`header_alloc`] returned that has not
-    /// been freed.
-    unsafe fn header_free(p: *mut c_void) {
-        if p.is_null() {
-            return;
-        }
-        // SAFETY: by this function's contract `p` came from `header_alloc`, so
-        // `p - HEADER` is the start of that allocation and the size it wrote is
-        // still there.
-        unsafe {
-            let base = p.cast::<u8>().sub(HEADER);
-            let size = base.cast::<usize>().read();
-            let layout = Layout::from_size_align(size + HEADER, HEADER)
-                .expect("the layout that allocated this block is representable");
-            std::alloc::dealloc(base, layout);
-        }
-    }
-
-    /// `#[repr(C)]` with `base` first is load-bearing: ONNX Runtime is handed
-    /// `&mut base` and passes it back as `this_`, so casting `this_` to
-    /// `*const CountingAllocator` is only valid because the two share an
-    /// address.
-    #[repr(C)]
-    struct CountingAllocator {
-        base: sys::OrtAllocator,
-        allocs: AtomicUsize,
-        frees: AtomicUsize,
-        info: *const sys::OrtMemoryInfo,
-    }
-
-    unsafe extern "C" fn ca_alloc(this_: *mut sys::OrtAllocator, size: usize) -> *mut c_void {
-        // SAFETY: ONNX Runtime only ever passes back the pointer it was given,
-        // which is `&mut CountingAllocator::base`; `base` is the first field of
-        // a `#[repr(C)]` struct, so that address is the struct's address. The
-        // struct outlives every block allocated through it.
-        let me = unsafe { &*this_.cast::<CountingAllocator>() };
-        me.allocs.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: the result is only ever released through `ca_free`, which
-        // calls `header_free`.
-        unsafe { header_alloc(size) }
-    }
-
-    unsafe extern "C" fn ca_free(this_: *mut sys::OrtAllocator, p: *mut c_void) {
-        // SAFETY: as in `ca_alloc`.
-        let me = unsafe { &*this_.cast::<CountingAllocator>() };
-        me.frees.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: ONNX Runtime passes back a pointer this allocator returned
-        // from `ca_alloc`, i.e. from `header_alloc`, and does so once per block.
-        unsafe { header_free(p) };
-    }
-
-    unsafe extern "C" fn ca_info(this_: *const sys::OrtAllocator) -> *const sys::OrtMemoryInfo {
-        // SAFETY: as in `ca_alloc`.
-        let me = unsafe { &*this_.cast::<CountingAllocator>() };
-        me.info
-    }
-
-    impl CountingAllocator {
-        fn boxed(info: &MemoryInfo) -> Box<Self> {
-            Box::new(CountingAllocator {
-                base: sys::OrtAllocator {
-                    version: sys::ORT_API_VERSION,
-                    Alloc: Some(ca_alloc),
-                    Free: Some(ca_free),
-                    Info: Some(ca_info),
-                    // Same signature as `Alloc`; ONNX Runtime falls back to
-                    // `Alloc` when this is null, so pointing both at one
-                    // function keeps the counters describing one pool.
-                    Reserve: Some(ca_alloc),
-                    GetStats: None,
-                    AllocOnStream: None,
-                    Shrink: None,
-                },
-                allocs: AtomicUsize::new(0),
-                frees: AtomicUsize::new(0),
-                info: info.ptr,
-            })
-        }
-
-        fn as_ort(&mut self) -> *mut sys::OrtAllocator {
-            &raw mut self.base
-        }
-
-        fn allocs(&self) -> usize {
-            self.allocs.load(Ordering::SeqCst)
-        }
-
-        fn frees(&self) -> usize {
-            self.frees.load(Ordering::SeqCst)
-        }
-    }
+    // The instrument -- an `OrtAllocator` that counts every block it hands out
+    // and every block it takes back -- lives in `crate::counting_allocator`,
+    // shared with `session::tests`. Substituted for the session's default
+    // allocator on a live `IoBinding`, it is the only way to see the two-level
+    // free from inside this crate: the arrays `GetBoundOutputNames` and
+    // `GetBoundOutputValues` allocate never reach Rust's allocator, so a
+    // `#[global_allocator]` counter cannot see them.
 
     fn model() -> &'static Path {
         Path::new("tests/data/test_voice_commands/model.onnx")

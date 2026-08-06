@@ -297,8 +297,17 @@ pub struct Value {
     /// crate's proof that these bytes are reachable from exactly one `Value` and
     /// from nothing else, which `&mut self` alone does not establish.
     ///
-    /// Declared *after* `ptr` so that field-drop order runs it after the [`Drop`]
-    /// impl's `ReleaseValue`.
+    /// This buffer must outlive the `OrtValue` that borrows it, i.e. it must not
+    /// be freed until the [`Drop`] impl's `ReleaseValue` has run. **What
+    /// guarantees that is the `Drop` impl, not this field's position.** Rust
+    /// runs `Drop::drop` for the struct *first* and only then the drop glue of
+    /// each field, so `ReleaseValue` precedes this `Box`'s deallocation whatever
+    /// the declaration order. (Order relative to `ptr` could not matter in any
+    /// case: `ptr` is a `NonNull` and has no drop glue at all.)
+    ///
+    /// Spelled out because the comment that used to sit here reached the right
+    /// conclusion from a wrong premise, and reordering these fields on the
+    /// strength of it would be a change made for a reason that was never true.
     _buffer: Option<Box<dyn Any + Send>>,
     /// The memory description handed to `CreateTensorWithDataAsOrtValue`.
     ///

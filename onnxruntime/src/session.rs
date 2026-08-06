@@ -23,7 +23,7 @@ use crate::{
     AllocatorType, ElementType, GraphOptimizationLevel, MemType, Value, api, char_p_to_string,
     environment::Environment,
     error::{OrtApiError, OrtError, Result, assert_not_null_pointer, status_to_result},
-    io_binding::IoBinding,
+    io_binding::{DeclaredOutput, IoBinding},
     outputs::Outputs,
     run_options::RunOptions,
 };
@@ -880,7 +880,18 @@ impl<'a> Session<'a> {
                 self.session_ptr,
                 self.allocator_ptr,
                 self.inputs.iter().map(|i| i.name.clone()).collect(),
-                self.outputs.iter().map(|o| o.name.clone()).collect(),
+                // Not just the names: the binding checks a caller-supplied
+                // output buffer against the model's declaration exactly as
+                // `run_into` does, so it needs the element type and the
+                // dimensions too.
+                self.outputs
+                    .iter()
+                    .map(|o| DeclaredOutput {
+                        name: o.name.clone(),
+                        element_type: o.output_type,
+                        dimensions: o.dimensions.clone(),
+                    })
+                    .collect(),
             )
         }
     }
@@ -1129,6 +1140,12 @@ impl<'a> Session<'a> {
     /// not started; those are left to the runtime, which reports them as
     /// [`OrtError::Run`].
     ///
+    /// The per-buffer half -- element type, rank, concrete dimensions, buffer
+    /// ownership -- lives in [`check_preallocated_output`], which
+    /// [`IoBinding::bind_output`](crate::io_binding::IoBinding::bind_output)
+    /// also calls. What stays here is what only a *run* has: resolving the name
+    /// to a slot index, and refusing the same output twice.
+    ///
     /// Returns `(slot index, OrtValue)` pairs. The pointers are borrowed, not
     /// transferred: each belongs to a [`Value`] the caller holds and `supplied`
     /// keeps mutably borrowed for the whole run.
@@ -1157,61 +1174,93 @@ impl<'a> Session<'a> {
             given[index] = true;
 
             let declared = &self.outputs[index];
-
-            // Element type first: a buffer of the wrong type is wrong whatever
-            // its shape, and reporting the shape mismatch of an `f64` buffer
-            // handed to an `f32` output would name the less wrong thing.
-            let actual_type = value.element_type()?;
-            if actual_type != declared.output_type {
-                error!(
-                    "Output {:?}: buffer holds {:?}, the model declares {:?}",
-                    name, actual_type, declared.output_type
-                );
-                return Err(OrtError::OutputTypeMismatch {
-                    name: (*name).to_owned(),
-                    actual: actual_type,
-                    expected: declared.output_type,
-                });
-            }
-
-            let actual = value.shape()?;
-            let compatible = actual.len() == declared.dimensions.len()
-                && actual
-                    .iter()
-                    .zip(declared.dimensions.iter())
-                    .all(|(actual, declared)| match declared {
-                        None => true,
-                        Some(expected) => *actual >= 0 && *actual as u64 == u64::from(*expected),
-                    });
-            if !compatible {
-                error!(
-                    "Output {:?}: buffer shape {:?} does not match the model's {:?}",
-                    name, actual, declared.dimensions
-                );
-                return Err(OrtError::OutputShapeMismatch {
-                    name: (*name).to_owned(),
-                    actual,
-                    expected: declared.dimensions.clone(),
-                });
-            }
-
-            // LAST, deliberately, and for the same reason `try_view_mut` puts the
-            // identical rule last: it is the one check that is about *who owns
-            // the bytes* rather than about whether the buffer fits, so putting it
-            // first would report "the runtime allocated this" for a buffer whose
-            // shape or type was the wronger thing. Ordering it here costs one
-            // branch on an error path and keeps every other error observable.
-            if !value.owns_its_buffer() {
-                return Err(OrtError::RuntimeOwnedOutputBuffer {
-                    name: (*name).to_owned(),
-                });
-            }
+            check_preallocated_output(name, declared.output_type, &declared.dimensions, value)?;
 
             lent.push((index, value.as_ptr()));
         }
 
         Ok(lent)
     }
+}
+
+/// Every rule a caller-supplied output buffer must satisfy, in one place.
+///
+/// **Two entry points accept such a buffer** -- [`Session::run_into`] and
+/// [`IoBinding::bind_output`](crate::io_binding::IoBinding::bind_output) (with
+/// [`bind_input_output`](crate::io_binding::IoBinding::bind_input_output)) --
+/// and they used to disagree about how much they checked: `run_into` validated
+/// element type, rank and every concrete dimension up front, while the binding
+/// path ran only the ownership check and let the runtime reject the shape
+/// mid-run. The same user error therefore got two different diagnoses depending
+/// on which door it came through. One function, called from both, is what stops
+/// that recurring.
+///
+/// # Why bind time is as good a moment as run time
+///
+/// Everything checked here is read out of the model's *declaration*, which is
+/// fixed when the graph file is loaded and cannot move afterwards -- so
+/// performing the check when a tensor is bound is not weaker than performing it
+/// when a run starts. What is **not** checked, on either path, is a dynamic
+/// dimension: the model declares `None` there and the extent is decided by the
+/// inputs of a run that has not happened. Those stay the runtime's to reject,
+/// as [`OrtError::Run`] from `run_into` and as
+/// [`OrtError::RunWithBinding`] from a binding.
+///
+/// # Order
+///
+/// Type, then shape, then ownership -- and the order is deliberate at both ends.
+/// Type first because a buffer of the wrong type is wrong whatever its shape.
+/// Ownership last for the same reason `try_view_mut` puts the identical rule
+/// last: it is the one check about *who owns the bytes* rather than about
+/// whether the buffer fits, so putting it first would report "the runtime
+/// allocated this" for a buffer whose shape or type was the wronger thing.
+pub(crate) fn check_preallocated_output(
+    name: &str,
+    declared_type: ElementType,
+    declared_dimensions: &[Option<u32>],
+    value: &Value,
+) -> Result<()> {
+    let actual_type = value.element_type()?;
+    if actual_type != declared_type {
+        error!(
+            "Output {:?}: buffer holds {:?}, the model declares {:?}",
+            name, actual_type, declared_type
+        );
+        return Err(OrtError::OutputTypeMismatch {
+            name: name.to_owned(),
+            actual: actual_type,
+            expected: declared_type,
+        });
+    }
+
+    let actual = value.shape()?;
+    let compatible = actual.len() == declared_dimensions.len()
+        && actual
+            .iter()
+            .zip(declared_dimensions.iter())
+            .all(|(actual, declared)| match declared {
+                None => true,
+                Some(expected) => *actual >= 0 && *actual as u64 == u64::from(*expected),
+            });
+    if !compatible {
+        error!(
+            "Output {:?}: buffer shape {:?} does not match the model's {:?}",
+            name, actual, declared_dimensions
+        );
+        return Err(OrtError::OutputShapeMismatch {
+            name: name.to_owned(),
+            actual,
+            expected: declared_dimensions.to_vec(),
+        });
+    }
+
+    if !value.owns_its_buffer() {
+        return Err(OrtError::RuntimeOwnedOutputBuffer {
+            name: name.to_owned(),
+        });
+    }
+
+    Ok(())
 }
 
 /// The "no pre-allocated outputs" argument for `Session::run_inner`.
@@ -1842,12 +1891,13 @@ mod tests {
     //!
     //! # The instrument
     //!
-    //! A caller-supplied `OrtAllocator` whose `Free` callback counts. The tensor
-    //! is built with `CreateTensorAsOrtValue` through it, so `ReleaseValue` on
-    //! that tensor fires the counter exactly once -- which turns "was it
-    //! released?" into an integer this frame can read. It is the same instrument
-    //! T2-00 and T2-02 used to measure what ONNX Runtime does to a caller's slot
-    //! on a failing `Run`, pointed here at what *this crate* does to one.
+    //! A caller-supplied `OrtAllocator` whose `Free` callback counts, shared with
+    //! `io_binding::tests` as `crate::counting_allocator`. The tensor is built
+    //! with `CreateTensorAsOrtValue` through it, so `ReleaseValue` on that tensor
+    //! fires the counter exactly once -- which turns "was it released?" into an
+    //! integer this frame can read. It is the same instrument T2-00 and T2-02
+    //! used to measure what ONNX Runtime does to a caller's slot on a failing
+    //! `Run`, pointed here at what *this crate* does to one.
     //!
     //! # Why no test here double-frees
     //!
@@ -1864,137 +1914,10 @@ mod tests {
     //! job is to make `frees == 0` mean something: without it, a dead counter
     //! and a correct `Drop` would be indistinguishable.
 
-    use std::{
-        alloc::Layout,
-        ptr,
-        sync::atomic::{AtomicUsize, Ordering},
-    };
+    use std::ptr;
 
     use super::*;
-    use crate::memory::MemoryInfo;
-
-    /// Bytes reserved ahead of every block so `Free` can rebuild the `Layout`.
-    ///
-    /// 64 rather than 8 so the pointer handed to ONNX Runtime keeps 64-byte
-    /// alignment, which is what its own CPU allocator provides.
-    const HEADER: usize = 64;
-
-    /// A caller-supplied `OrtAllocator` that counts what is done with it.
-    ///
-    /// `#[repr(C)]` with `base` first is load-bearing: ONNX Runtime is handed
-    /// `&mut base` and passes it back as `this_`, so casting `this_` to
-    /// `*const CountingAllocator` is only valid because the two share an address.
-    #[repr(C)]
-    struct CountingAllocator {
-        base: sys::OrtAllocator,
-        allocs: AtomicUsize,
-        frees: AtomicUsize,
-        info: *const sys::OrtMemoryInfo,
-    }
-
-    /// # Safety
-    ///
-    /// The returned pointer must be freed only by [`header_free`].
-    unsafe fn header_alloc(size: usize) -> *mut c_void {
-        let Ok(layout) = Layout::from_size_align(size + HEADER, HEADER) else {
-            return ptr::null_mut();
-        };
-        // SAFETY: `layout` has a non-zero size, since `HEADER` is 64.
-        let base = unsafe { std::alloc::alloc(layout) };
-        if base.is_null() {
-            return ptr::null_mut();
-        }
-        // SAFETY: `base` points at `size + HEADER` writable bytes aligned to 64,
-        // so the first `size_of::<usize>()` of them are a valid place for the
-        // length, and `base + HEADER` is in bounds.
-        unsafe {
-            base.cast::<usize>().write(size);
-            base.add(HEADER).cast::<c_void>()
-        }
-    }
-
-    /// # Safety
-    ///
-    /// `p` must be null or a pointer [`header_alloc`] returned that has not been
-    /// freed.
-    unsafe fn header_free(p: *mut c_void) {
-        if p.is_null() {
-            return;
-        }
-        // SAFETY: by this function's contract `p` came from `header_alloc`, so
-        // `p - HEADER` is the start of that allocation and the size it wrote is
-        // still there.
-        unsafe {
-            let base = p.cast::<u8>().sub(HEADER);
-            let size = base.cast::<usize>().read();
-            let layout = Layout::from_size_align(size + HEADER, HEADER)
-                .expect("the layout that allocated this block is representable");
-            std::alloc::dealloc(base, layout);
-        }
-    }
-
-    unsafe extern "C" fn ca_alloc(this_: *mut sys::OrtAllocator, size: usize) -> *mut c_void {
-        // SAFETY: ONNX Runtime only ever passes back the pointer it was given,
-        // which is `&mut CountingAllocator::base`; `base` is the first field of a
-        // `#[repr(C)]` struct, so that address is the struct's address. The
-        // struct outlives every value allocated through it, which is what the C
-        // API requires of a caller-supplied allocator.
-        let me = unsafe { &*this_.cast::<CountingAllocator>() };
-        me.allocs.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: the result is only ever released through `ca_free`, which calls
-        // `header_free`.
-        unsafe { header_alloc(size) }
-    }
-
-    unsafe extern "C" fn ca_free(this_: *mut sys::OrtAllocator, p: *mut c_void) {
-        // SAFETY: as in `ca_alloc`.
-        let me = unsafe { &*this_.cast::<CountingAllocator>() };
-        me.frees.fetch_add(1, Ordering::SeqCst);
-        // SAFETY: ONNX Runtime passes back a pointer this allocator returned from
-        // `ca_alloc`, i.e. from `header_alloc`, and does so once per block.
-        unsafe { header_free(p) };
-    }
-
-    unsafe extern "C" fn ca_info(this_: *const sys::OrtAllocator) -> *const sys::OrtMemoryInfo {
-        // SAFETY: as in `ca_alloc`.
-        let me = unsafe { &*this_.cast::<CountingAllocator>() };
-        me.info
-    }
-
-    impl CountingAllocator {
-        fn boxed(memory_info: &MemoryInfo) -> Box<Self> {
-            Box::new(CountingAllocator {
-                base: sys::OrtAllocator {
-                    version: sys::ORT_API_VERSION,
-                    Alloc: Some(ca_alloc),
-                    Free: Some(ca_free),
-                    Info: Some(ca_info),
-                    // Same signature as `Alloc`; ONNX Runtime falls back to
-                    // `Alloc` when this is null, so pointing both at one function
-                    // keeps the counters describing one pool.
-                    Reserve: Some(ca_alloc),
-                    GetStats: None,
-                    AllocOnStream: None,
-                    Shrink: None,
-                },
-                allocs: AtomicUsize::new(0),
-                frees: AtomicUsize::new(0),
-                info: memory_info.ptr,
-            })
-        }
-
-        fn as_ort(&mut self) -> *mut sys::OrtAllocator {
-            &raw mut self.base
-        }
-
-        fn frees(&self) -> usize {
-            self.frees.load(Ordering::SeqCst)
-        }
-
-        fn allocs(&self) -> usize {
-            self.allocs.load(Ordering::SeqCst)
-        }
-    }
+    use crate::{counting_allocator::CountingAllocator, memory::MemoryInfo};
 
     /// A `[2, 3]` `f32` tensor whose storage came from `alloc`.
     ///

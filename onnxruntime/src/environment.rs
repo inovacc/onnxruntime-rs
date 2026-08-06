@@ -287,7 +287,17 @@ pub(crate) fn test_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
     lazy_static! {
         static ref CONCURRENT_TEST_RUN: std::sync::RwLock<()> = std::sync::RwLock::new(());
     }
-    CONCURRENT_TEST_RUN.write().unwrap()
+    // NOT `.unwrap()`. The guarded data is `()`, so there is no invariant a
+    // panicking test could have left half-updated -- the only thing this lock
+    // protects is *serialisation*, and a panic while holding it does not make
+    // serialisation impossible for the next test. With `.unwrap()`, one
+    // panicking test poisons the lock and every later unit test that builds an
+    // `Environment` panics on acquisition instead of running: a single genuine
+    // failure turns into a cascade of failures that say nothing about their own
+    // subject, which is exactly the noise that makes a suite unreadable.
+    CONCURRENT_TEST_RUN
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 #[cfg(test)]

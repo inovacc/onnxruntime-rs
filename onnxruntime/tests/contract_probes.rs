@@ -342,6 +342,19 @@ impl<T: Elem> Drop for Borrowed<T> {
 
 // ---------------------------------------------------------------------------
 // The Q2 instrument: an `OrtAllocator` that counts frees.
+//
+// This is the THIRD copy of this instrument, and the only one that stays a copy.
+// The two in-crate copies -- `src/session.rs`'s tests and `src/io_binding.rs`'s
+// tests -- were collapsed into `crate::counting_allocator` in the Plan 3 final
+// review. This file cannot use that module: it is an integration test, so it
+// links against `onnxruntime` the way any external consumer does and can reach
+// only `pub` items, while `counting_allocator` is `#[cfg(test)] pub(crate)`.
+// Making it reachable from here would mean publishing a test instrument as
+// public API, which is a worse trade than one duplicate.
+//
+// So: if `src/counting_allocator.rs` changes in a way that matters -- the
+// header size, the `Reserve` wiring, the `#[repr(C)]` layout argument -- this
+// copy has to be updated by hand. Nothing enforces that.
 // ---------------------------------------------------------------------------
 
 /// Bytes reserved ahead of every block so `Free` can rebuild the `Layout`.
