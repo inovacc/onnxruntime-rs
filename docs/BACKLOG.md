@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:003 (RFC 3339) 2026-08-06T06:15:05Z -->
+<!-- rev:004 (RFC 3339) 2026-08-06T07:32:35Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -112,9 +112,10 @@ passes, raise it to the version that does, or drop the field entirely.
 
 ### BL-005 — the excluded `onnxruntime` safe crate does not compile, and its manifest has no `publish` key
 
-**Status:** OPEN — owned by Plan 2
+**Status:** RESOLVED by Plan 2 — both facts closed
 **Area:** `onnxruntime/`
 **Found:** Task 5 review
+**Closed:** Plan 2 final review pass
 
 Two separate facts about the same crate:
 
@@ -128,8 +129,22 @@ Two separate facts about the same crate:
    workspace-`exclude`d it inherits **nothing** from `[workspace.package]`, so
    the project-wide "never publish" default is not actually expressed there.
 
-**Fix:** both belong to the Plan 2 rebuild. Fact 2 is a one-line addition and
-should not wait for fact 1 if the crate is touched for any other reason.
+**How each was closed:**
+
+1. The crate is a workspace **member** again and compiles. It is built and
+   tested by every gate in this project — `cargo check --workspace
+   --all-targets`, `cargo test --workspace`, `cargo clippy --workspace
+   --all-targets`. Fact 1 stopped being true when Plan 2 rebuilt the safe layer
+   on the 1.28 `-sys` foundation.
+2. `onnxruntime/Cargo.toml:22` now reads `publish.workspace = true`, which
+   inherits the workspace's `publish = false`. Because the crate is a member
+   rather than `exclude`d, inheritance works and the project-wide "never
+   publish" default is expressed for the one crate a user would actually
+   publish.
+
+Both facts are gone, so the entry is closed rather than carried. Kept (not
+deleted) so that a reader arriving from a Plan 1 review note lands on the
+resolution instead of on a live-looking item.
 
 ---
 
@@ -269,6 +284,41 @@ also make the diff impossible to review as either one.
 **Fix:** add `OrtDownloadError::MissingContentLength`, or drop the length check
 entirely and stream the body to disk (the byte-count comparison afterwards is
 the only thing that uses it, and it is not a security control).
+
+---
+
+### BL-018 — overridable initializers are unreachable, so genuinely optional model inputs cannot be fed
+
+**Status:** OPEN — missing capability, not a trade-off
+**Area:** `onnxruntime/src/session.rs` (the `dangerous` module, `Session::run`)
+**Found:** Plan 2 final review pass
+
+ONNX Runtime splits a graph's feedable tensors in two. `SessionGetInputCount` /
+`SessionGetInputName` report the **required** inputs; `SessionGetOverridableInitializerCount`
+/ `SessionGetOverridableInitializerName` /
+`SessionGetOverridableInitializerTypeInfo` report the initializers a caller *may*
+override at run time — weights, biases, thresholds and anything else the exporter
+baked into the model with a default value.
+
+This crate never calls the second family. Consequences:
+
+* `Session::inputs` lists only the required inputs, so an overridable
+  initializer is invisible to a caller reading the session.
+* `Session::run` validates supplied names against `self.inputs` and returns
+  `OrtError::UnknownInputName` for anything else, so an overridable initializer
+  cannot be fed even by a caller who knows its name.
+
+The C API accepts both kinds in `Run`'s `input_names` array; the restriction is
+this crate's alone. So a model that exposes a tunable — a very common export
+shape — cannot have it tuned through this API at all. That is a missing
+capability, not an accepted limitation, which is why it is here and not in
+`docs/ISSUES.md` (`ISS-005` records the user-visible half and points here).
+
+**Fix:** read the overridable-initializer triple in the same `dangerous` sweep
+that reads the inputs, expose them as a separate `Session::overridable_initializers`
+field (separate, because they are optional and required inputs are not), and let
+`validate_inputs` accept a name from either list while still demanding every
+*required* input.
 
 ---
 

@@ -1,6 +1,6 @@
 # onnxruntime-rs
 
-<!-- rev:004 (RFC 3339) 2026-08-06T06:15:05Z -->
+<!-- rev:005 (RFC 3339) 2026-08-06T07:32:35Z -->
 
 Rust bindings to [Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime)
 C API, targeting **ONNX Runtime 1.28.0**.
@@ -187,11 +187,21 @@ failure says which file.
 - `tests/run_failure.rs` — a per-thread counting allocator, proving a *failed*
   inference returns every Rust byte it took. Each measurement is paired with a
   control that leaks deliberately, so the instrument is shown able to fail.
-- `tests/tier1.rs` — the encoder end to end: `i64` token ids into
-  `bert_toy_optimized.onnx`, `f32` logits out, plus a golden comparison against
-  an expected-output `.pb` ONNX Runtime itself wrote, and a negative control
-  that perturbs one input value and requires the comparison to fail. Fixture
-  provenance and licence: [`onnxruntime/tests/data/README.md`](onnxruntime/tests/data/README.md).
+- `tests/tier1.rs` — two different models, doing two different jobs:
+  - **the encoder end to end**, on `bert_toy_optimized.onnx`: three `i64` token-id
+    inputs in, `f32` logits out — the heterogeneous shape the pre-rebuild
+    `run<TIn, TOut>` signature could not express at all. This model has **no
+    upstream expected output**, so nothing here is compared against a golden
+    file; what is asserted is the model's declared shapes, that inference runs,
+    and that the outputs are finite and correctly shaped.
+  - **the numeric oracle**, on `test_voice_commands/`: a different model, which
+    *does* ship upstream-authored test data. Its output is compared value by
+    value against `output_0.pb`, a `TensorProto` ONNX Runtime itself wrote, with
+    a negative control that perturbs one input and requires the comparison to
+    fail.
+
+  Fixture provenance, licence, and why the oracle could not come from the encoder:
+  [`onnxruntime/tests/data/README.md`](onnxruntime/tests/data/README.md).
 
 These are machine results, not a claim that the crate is correct.
 

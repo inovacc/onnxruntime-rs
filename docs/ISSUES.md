@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:005 (RFC 3339) 2026-08-05T21:48:13Z -->
+<!-- rev:006 (RFC 3339) 2026-08-06T07:32:35Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -180,3 +180,79 @@ total transfer but does not by itself change which paths are long.
 paths, which check out successfully regardless of this issue — confirmed
 during the same verification run that found it (20/20 tests passed against a
 submodule left dirty by this exact failure).
+
+---
+
+## ISS-005 — accepted limitations of the safe `onnxruntime` crate (Plan 2)
+
+**Status:** OPEN — accepted; each is a deliberate decision, recorded here so it
+is not re-litigated
+**Area:** `onnxruntime/` (the safe layer)
+**Recorded:** Plan 2 final review pass
+
+ISS-001 to ISS-004 are all `onnxruntime-sys` limitations. Plan 2 rebuilt the
+safe crate and made its own set of decisions; those were argued in source
+comments and in task reports, but not in this ledger. They are collected here.
+
+### `Session` is `Send` but **not** `Sync`
+
+One thread at a time may own a `Session`; two threads may not call `run(&self)`
+on the same one. `Sync` would be a promise that concurrent `Run` on a single
+`OrtSession` is safe, and the C API does not say that anywhere — the header's
+"Multiple threads might be used to run the model based on the options in the
+::OrtSession" (`onnxruntime_c_api.h:1408`) is about ORT's *own* intra-op pool,
+not about two callers. An unproven `Sync` is not a small risk: it is a claim
+safe code would be entitled to build on.
+
+**Consequence for callers:** `Arc<Session>` is neither `Send` nor `Sync`, so it
+cannot cross a thread. Give each thread its own `Session` (they may share one
+`Environment`), or serialise access behind a `Mutex`.
+
+Adding an auto trait later is backwards compatible; removing one is not — so it
+stays off until something in the headers justifies it. The `unsafe impl Send`
+in `session.rs` carries the full argument at the declaration.
+
+### `bool` tensors are read as `u8`, and are not writable as `bool`
+
+`TensorElement` is deliberately not implemented for `bool`. A Rust `bool` has
+exactly two valid bit patterns; producing one from any other byte is *immediate*
+undefined behaviour, and nothing in the C API promises an ONNX `BOOL` tensor's
+buffer contains only `0` and `1` — the guarantee would have to hold for every
+execution provider, every custom op and every model file the runtime will load.
+`try_view::<u8>()` reads such a tensor faithfully and the caller decides what a
+stray `2` means. **This is not a candidate for a later relaxation.**
+
+### `Float16`, `Bfloat16`, the FP8/FP4 formats, the sub-byte packed ints, the complex types and `String` cannot be moved
+
+These are representable as `ElementType` values, so a model that uses them can
+be *inspected* — `Session::inputs`, `Session::outputs` and `Value::element_type`
+all report them. What the crate cannot do is move their data: there is no Rust
+primitive with the matching representation, so no sound `TensorElement` impl
+exists for them. `Value::from_array` returns
+`OrtError::UnsupportedElementType`, and `Value::try_view` cannot be called for
+them at all. Milder than the `bool` case: a future release could add newtype
+element types.
+
+### String tensors cannot be built through `Value`
+
+A Rust `&[String]` is not the `std::string[]` the runtime wants, so
+`Value::from_array` rejects `ElementType::String` rather than handing over
+bytes under a tag that does not describe them, and `Value::try_view` rejects it
+too (`GetTensorMutableData` documents string tensors as unsupported but does not
+actually reject them). The only path in the crate that can build one is the
+transitional `OrtTensor` (`CreateTensorAsOrtValue` + `FillStringTensor`), which
+`Session::run` no longer uses — see `docs/BACKLOG.md` **BL-014**.
+
+### Overridable initializers are unreachable
+
+The crate never calls `SessionGetOverridableInitializerCount` (or its `Name` /
+`TypeInfo` siblings), so a model's optional, override-at-run-time initializers
+are neither listed by `Session::inputs` nor accepted by `Session::run`, which
+rejects any name it does not find there.
+
+Unlike the four above, **this one is a missing capability rather than a
+decision** — a model exporting a tunable simply cannot have it tuned through
+this API. It is tracked for implementation as `docs/BACKLOG.md` **BL-018**; it
+is listed here only because the user-visible symptom (`UnknownInputName` for a
+name the model really does declare) belongs in the limitations ledger a caller
+would read.
