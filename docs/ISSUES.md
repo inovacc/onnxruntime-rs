@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:010 (RFC 3339) 2026-08-06T13:45:31Z -->
+<!-- rev:011 (RFC 3339) 2026-08-06T16:25:07Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -320,3 +320,58 @@ this API. It is tracked for implementation as `docs/BACKLOG.md` **BL-018**; it
 is listed here only because the user-visible symptom (`UnknownInputName` for a
 name the model really does declare) belongs in the limitations ledger a caller
 would read.
+
+---
+
+## ISS-006 — accepted limitations of pre-allocated outputs (`Session::run_into`, Plan 3 / T2-04)
+
+**Status:** OPEN — accepted; both are deliberate, and both are additive to relax
+**Area:** `onnxruntime/src/session.rs` (`run_into`, `run_into_with_options`,
+`validate_preallocated_outputs`)
+**Recorded:** T2-04
+
+### An earlier inference *output* may not be supplied as an output buffer
+
+`run_into` refuses a `Value` whose buffer the runtime allocated, with
+`OrtError::RuntimeOwnedOutputBuffer`. Only a buffer built by `Value::from_vec`
+or `Value::from_array` is accepted.
+
+This is `Value::try_view_mut`'s restriction asked from the other side, and for
+the same reason: nothing in the C API says two `OrtValue`s never share one
+buffer, and an operator registered with an alias (ORT's `Identity` is) can make
+an output tensor *be* its input's buffer — which for an output produced from an
+initializer would mean the next run writing into the session's own weights.
+`try_view_mut` refuses to let Rust write there; `run_into` refuses to ask the
+runtime to.
+
+**ONNX Runtime itself accepts it.** That was measured, not assumed: with the
+check removed, the same call returns `Ok`
+(`.scripts/113-D_falsify_F4_no_ownership_rule.out.txt`). The refusal is this
+crate's conservatism, not the runtime's rule. Nothing is lost by it — a
+`from_vec` buffer serves the reuse case exactly — and relaxing it later is a
+backwards-compatible change while adding it later would not be.
+
+### One `Value` cannot be both an input and an output of the same call
+
+`run_into` takes inputs as `&Value` and outputs as `&mut Value`, so the borrow
+checker refuses to let one `Value` be both. ONNX Runtime **does** accept that
+aliasing — T2-00's Q3 measured a genuine in-place KV cache through plain `Run`
+on a `past_present_share_buffer` graph — so this is a capability the runtime has
+and this API does not expose.
+
+It is accepted because the alternative is a shared-borrow API in which a live
+`try_view` could coexist with the runtime writing through the same pointer, and
+because the C API nowhere sanctions the aliasing that would justify the risk.
+An in-place cache therefore needs a shape this crate does not yet have; it is a
+question for the `IoBinding` tasks or for a later, deliberately designed
+aliasing API, not something to reach by loosening `run_into`'s borrows.
+
+### Exact shape is a runtime check, in two places
+
+There is no compile-time form of it and there cannot be: a model's output shape
+is data read out of the graph file at load time, and a dynamic dimension has no
+extent until a particular run's inputs fix it. So `run_into` checks rank,
+concrete dimensions and element type *before* the run (`OutputShapeMismatch`,
+`OutputTypeMismatch`), and a dynamic-dimension mismatch is reported by the
+runtime mid-run as `OrtError::Run`. Both are covered by
+`tests/preallocated_outputs.rs`.

@@ -276,6 +276,84 @@ pub enum OrtError {
         /// Every output name the model produces, in the model's own order.
         available: Vec<String>,
     },
+    /// A pre-allocated output buffer was supplied under a name the model does
+    /// not declare as an output.
+    ///
+    /// Deliberately *not* [`OrtError::UnknownOutputName`], which is about
+    /// looking a name up in a result set that already exists. This one is
+    /// raised **before** the run, while the caller's buffers are being matched
+    /// against the graph, so "this run produced no output named ..." would be
+    /// describing a run that has not happened.
+    #[error("the model has no output named {name:?}; its outputs are {available:?}")]
+    UndeclaredOutput {
+        /// The name the caller supplied a buffer under.
+        name: String,
+        /// Every output name the model declares, in the model's own order.
+        available: Vec<String>,
+    },
+    /// The same model output was given more than one pre-allocated buffer.
+    #[error("more than one buffer was supplied for the model output {name:?}")]
+    DuplicateOutput {
+        /// The model output that was given a buffer twice.
+        name: String,
+    },
+    /// A pre-allocated output buffer's shape disagrees with the shape the model
+    /// declares for that output.
+    ///
+    /// Output reuse is **exact-shape**: ONNX Runtime writes into a correctly
+    /// shaped pre-allocated output in place and rejects every other shape, and
+    /// it does not resize, truncate or reinterpret one that does not fit -- not
+    /// even a shape with the same element count.
+    ///
+    /// A `None` in `expected` is a symbolic ("dynamic") dimension. Only the
+    /// concrete ones can be compared here, because the extent a dynamic
+    /// dimension takes is decided by the inputs of the run that has not started
+    /// yet; a dynamic mismatch is therefore reported by the runtime as
+    /// [`OrtError::Run`] instead.
+    #[error("output buffer {name:?} has shape {actual:?}, but the model declares {expected:?}")]
+    OutputShapeMismatch {
+        /// The model output the buffer was supplied for.
+        name: String,
+        /// The shape the runtime reports for the supplied tensor.
+        actual: Vec<i64>,
+        /// The shape the model declares; `None` is a dynamic dimension.
+        expected: Vec<Option<u32>>,
+    },
+    /// A tensor whose buffer the *runtime* allocated -- an earlier inference
+    /// output -- was supplied as a pre-allocated output buffer.
+    ///
+    /// The sibling of [`OrtError::RuntimeOwnedBuffer`], and refused for exactly
+    /// the same reason: nothing in the C API says two `OrtValue`s never share one
+    /// buffer, and an operator registered with an alias (ORT's `Identity` is) can
+    /// make an output tensor *be* its input's buffer -- which for an output
+    /// produced from an initializer would mean the next run writes into the
+    /// session's own weights. This crate can prove a buffer is reachable from
+    /// exactly one place only for the ones it allocated itself, so those are the
+    /// only ones it will hand to `Run` as an output.
+    ///
+    /// Conservative, not a claim that a given output *does* alias. Build the
+    /// buffer with [`Value::from_vec`](crate::Value::from_vec) or
+    /// [`Value::from_array`](crate::Value::from_array) and the restriction does
+    /// not apply; reading an inference output with
+    /// [`Value::try_view`](crate::Value::try_view) is unaffected.
+    #[error(
+        "the buffer supplied for output {name:?} was allocated by the runtime; only a tensor built by Value::from_vec or Value::from_array may be supplied as a pre-allocated output"
+    )]
+    RuntimeOwnedOutputBuffer {
+        /// The model output the buffer was supplied for.
+        name: String,
+    },
+    /// A pre-allocated output buffer holds a different element type from the one
+    /// the model declares for that output.
+    #[error("output buffer {name:?} holds {actual:?}, but the model declares {expected:?}")]
+    OutputTypeMismatch {
+        /// The model output the buffer was supplied for.
+        name: String,
+        /// The element type the runtime reports for the supplied tensor.
+        actual: ElementType,
+        /// The element type the model declares for that output.
+        expected: ElementType,
+    },
 }
 
 /// Error used when dimensions of input (from model and from inference call)

@@ -557,6 +557,13 @@ impl<'a> Session<'a> {
     ///   concrete (non-symbolic) dimension the model declares.
     /// * [`OrtError::Run`] -- the runtime rejected or failed the inference.
     ///
+    /// # See also
+    ///
+    /// * [`run_with_options`](Self::run_with_options) -- the same run, with a
+    ///   [`RunOptions`] that another thread can use to cancel it.
+    /// * [`run_into`](Self::run_into) -- the same run, writing into output
+    ///   buffers the caller already owns instead of allocating one per call.
+    ///
     /// # Example
     ///
     /// ```no_run
@@ -581,7 +588,7 @@ impl<'a> Session<'a> {
         // API documents it as "will use a default ::OrtRunOptions"
         // (`onnxruntime_c_api.h:1412`) -- which is precisely what this signature
         // means. There is no object to keep alive on this path.
-        unsafe { self.run_inner(inputs, std::ptr::null()) }
+        unsafe { self.run_inner(inputs, std::ptr::null(), no_preallocated_outputs()) }
     }
 
     /// Runs the model with explicit [`RunOptions`] -- the form that can be
@@ -650,14 +657,178 @@ impl<'a> Session<'a> {
         // same object concurrently; that is the documented use of these options
         // (`onnxruntime_c_api.h:1854`) and is why `Run` takes them as `const*`
         // (`:1424`).
-        unsafe { self.run_inner(inputs, options.as_ptr()) }
+        unsafe { self.run_inner(inputs, options.as_ptr(), no_preallocated_outputs()) }
     }
 
-    /// The body of [`run`](Self::run) and
-    /// [`run_with_options`](Self::run_with_options).
+    /// Runs the model **into buffers the caller already owns**, instead of
+    /// letting ONNX Runtime allocate a fresh output tensor per run.
     ///
-    /// The two differ in one argument and nothing else, so they share one
-    /// implementation rather than one being a copy of the other that can drift.
+    /// This is the plain-`Run` form of output reuse. It needs no `IoBinding`:
+    /// `Run`'s output array already accepts "an array of nullptr values, in this
+    /// case ::OrtValue objects will be allocated and pointers to them will be
+    /// set into the `outputs` array" (`onnxruntime_c_api.h:1418-1420`) -- and by
+    /// the same token, an entry that is *not* null is a tensor the runtime
+    /// writes into rather than one it allocates.
+    ///
+    /// Every model output the caller does **not** supply a buffer for is still
+    /// allocated by the runtime and comes back in the returned [`Outputs`]. So
+    /// the return value holds exactly the outputs this call allocated, in model
+    /// order; the pre-allocated ones are already in the caller's own [`Value`]s,
+    /// which is the entire point, and putting them in the result too would mean
+    /// two owners for one `OrtValue`.
+    ///
+    /// # Exact shape, and where that is enforced
+    ///
+    /// **Output reuse is exact-shape.** A correctly shaped buffer is written
+    /// into in place -- same allocation, no copy, no reallocation. Any other
+    /// shape is *rejected*, never resized and never truncated; a shape with the
+    /// same element count but a different layout (`[2, 13]` for a `[1, 26]`
+    /// output) is rejected too, so the comparison is on the shape and not on the
+    /// byte count.
+    ///
+    /// This cannot be a compile-time constraint, and it is worth saying why
+    /// rather than leaving it as an omission: a model's output shape is data
+    /// read out of the graph file at load time, not a type, and a *dynamic*
+    /// dimension does not have an extent at all until the inputs of a particular
+    /// run fix it. So the check is a runtime one, and it happens in two places:
+    ///
+    /// * **Here, before the run.** Rank, every concrete dimension, and the
+    ///   element type are compared against what the model declares, and a
+    ///   mismatch is [`OrtError::OutputShapeMismatch`] or
+    ///   [`OrtError::OutputTypeMismatch`] naming the output and both shapes.
+    ///   Nothing has executed at that point.
+    /// * **Inside the runtime, during the run**, for a dimension the model
+    ///   declares as dynamic. Only the run can know the extent it takes, so this
+    ///   surfaces as [`OrtError::Run`] carrying ONNX Runtime's own message,
+    ///   which names the node and both shapes ("... has shape {1,4,99} but the
+    ///   computed output shape for this run is {1,5,99}").
+    ///
+    /// A failed run leaves the caller's buffers alone -- not released, not
+    /// replaced, not nulled -- so a `Value` handed in here is still usable after
+    /// an `Err`, holding whatever it held before.
+    ///
+    /// # Why `&mut Value`
+    ///
+    /// The runtime writes into the tensor's buffer. A `&Value` would let a view
+    /// handed out by [`try_view`](Value::try_view) stay alive across the call,
+    /// which is a read of memory being written; `&mut` is what makes the borrow
+    /// checker refuse that. It is also what stops the same `Value` being fed as
+    /// an input and supplied as an output of one call -- ONNX Runtime does
+    /// accept that aliasing, but this crate does not expose it, and a
+    /// conservative refusal is the right default for something the C API
+    /// nowhere sanctions.
+    ///
+    /// # Only a buffer this crate allocated
+    ///
+    /// The buffer must belong to a [`Value`] built by
+    /// [`from_vec`](Value::from_vec) or [`from_array`](Value::from_array); an
+    /// earlier inference *output* is refused with
+    /// [`OrtError::RuntimeOwnedOutputBuffer`].
+    ///
+    /// This is [`try_view_mut`](Value::try_view_mut)'s restriction, applied to
+    /// the same question from the other side, and it is deliberately not relaxed
+    /// here. Nothing in the C API says two `OrtValue`s never share one buffer --
+    /// an operator registered with an alias (ORT's `Identity` is) can make an
+    /// output tensor *be* its input's buffer -- so a runtime-allocated output
+    /// handed back in as an output slot could have the next run write into an
+    /// initializer, i.e. into the session's own weights. `try_view_mut` refuses
+    /// to let *Rust* write there; this refuses to ask the *runtime* to. Neither
+    /// is a claim that a particular output does alias.
+    ///
+    /// Nothing is lost by it: a buffer from `from_vec` serves the reuse case
+    /// exactly, and relaxing the rule later would be a backwards-compatible
+    /// change while adding it later would not.
+    ///
+    /// # Errors
+    ///
+    /// The same set as [`run`](Self::run), plus:
+    ///
+    /// * [`OrtError::UndeclaredOutput`] -- a buffer was supplied under a name
+    ///   the model does not declare as an output.
+    /// * [`OrtError::DuplicateOutput`] -- one output was given two buffers.
+    /// * [`OrtError::OutputTypeMismatch`] -- a buffer's element type is not the
+    ///   one the model declares for that output.
+    /// * [`OrtError::OutputShapeMismatch`] -- a buffer's rank, or one of its
+    ///   concrete dimensions, disagrees with the model.
+    /// * [`OrtError::RuntimeOwnedOutputBuffer`] -- the buffer belongs to an
+    ///   earlier inference output rather than to this crate.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use std::error::Error;
+    /// # use onnxruntime::{environment::Environment, ndarray::Array, Value};
+    /// # fn main() -> Result<(), Box<dyn Error>> {
+    /// # let environment = Environment::builder().with_name("example").build()?;
+    /// # let session = environment.new_session_builder()?.with_model_from_file("model.onnx")?;
+    /// let array = Array::linspace(0.0_f32, 1.0, 100);
+    /// let input = Value::from_array(array.view().into_dyn())?;
+    ///
+    /// // Allocated once, outside the loop -- this is the buffer every step reuses.
+    /// let mut scores = Value::from_vec(vec![0.0_f32; 26], [1, 26])?;
+    ///
+    /// let rest = session.run_into(
+    ///     [(session.inputs[0].name.as_str(), &input)],
+    ///     [(session.outputs[0].name.as_str(), &mut scores)],
+    /// )?;
+    /// // Every output was pre-allocated, so the runtime allocated nothing:
+    /// assert!(rest.is_empty());
+    ///
+    /// // The result was written into `scores` itself.
+    /// let view = scores.try_view::<f32>()?;
+    /// # let _ = view;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn run_into<'i, 'o>(
+        &self,
+        inputs: impl IntoIterator<Item = (&'i str, &'i Value)>,
+        outputs: impl IntoIterator<Item = (&'o str, &'o mut Value)>,
+    ) -> Result<Outputs> {
+        // SAFETY: null is what `run_inner` accepts as "no options", and the C
+        // API documents it as "will use a default ::OrtRunOptions"
+        // (`onnxruntime_c_api.h:1412`). There is no object to keep alive on this
+        // path.
+        unsafe { self.run_inner(inputs, std::ptr::null(), outputs) }
+    }
+
+    /// [`run_into`](Self::run_into) and
+    /// [`run_with_options`](Self::run_with_options) at once: reusable output
+    /// buffers **and** a run that can be cancelled.
+    ///
+    /// The decoding loop this crate exists to serve wants both -- a KV cache
+    /// that is not reallocated per step, and a way to stop a generation that has
+    /// run long enough -- and needing to pick one would make the combination
+    /// inexpressible rather than merely unspelled. Everything both methods
+    /// document applies unchanged; the three of them share one body.
+    ///
+    /// # Errors
+    ///
+    /// The union of [`run_into`](Self::run_into)'s and
+    /// [`run_with_options`](Self::run_with_options)'.
+    pub fn run_into_with_options<'i, 'o>(
+        &self,
+        inputs: impl IntoIterator<Item = (&'i str, &'i Value)>,
+        outputs: impl IntoIterator<Item = (&'o str, &'o mut Value)>,
+        options: &RunOptions,
+    ) -> Result<Outputs> {
+        // SAFETY: `options.as_ptr()` is the live `OrtRunOptions` that
+        // `RunOptions` owns, and `options` is borrowed for the whole of this
+        // call, so neither it nor the `Arc` behind it can be dropped before
+        // `run_inner` returns -- exactly the validity window `run_inner`
+        // requires. This is the same argument `run_with_options` makes, for the
+        // same pointer.
+        unsafe { self.run_inner(inputs, options.as_ptr(), outputs) }
+    }
+
+    /// The body of [`run`](Self::run),
+    /// [`run_with_options`](Self::run_with_options),
+    /// [`run_into`](Self::run_into) and
+    /// [`run_into_with_options`](Self::run_into_with_options).
+    ///
+    /// The four differ in two arguments and nothing else, so they share one
+    /// implementation rather than each being a copy of the others that can
+    /// drift.
     ///
     /// # Safety
     ///
@@ -668,12 +839,18 @@ impl<'a> Session<'a> {
     /// This is an `unsafe fn` rather than a private safe one for the same reason
     /// [`crate::char_p_to_string`] is: a safe function that hands a raw pointer
     /// to the C API states its precondition nowhere and enforces it with
-    /// nothing. Marking it makes each of the two call sites say, individually,
+    /// nothing. Marking it makes each of the four call sites say, individually,
     /// why the pointer it passes satisfies the contract.
-    unsafe fn run_inner<'i>(
-        &'i self,
+    ///
+    /// `outputs` needs no such clause. It is a safe argument: the pointers taken
+    /// out of it are the caller's `&mut Value`s, whose validity the borrow
+    /// checker establishes, and the slots they go into are tagged
+    /// [`SlotOwner::Caller`] so nothing here releases them.
+    unsafe fn run_inner<'i, 'o>(
+        &self,
         inputs: impl IntoIterator<Item = (&'i str, &'i Value)>,
         run_options_ptr: *const sys::OrtRunOptions,
+        outputs: impl IntoIterator<Item = (&'o str, &'o mut Value)>,
     ) -> Result<Outputs> {
         // Resolved before anything else in this frame, so that a load failure
         // cannot become an early return sitting in the middle of the C calls
@@ -682,6 +859,17 @@ impl<'a> Session<'a> {
 
         let supplied: Vec<(&str, &Value)> = inputs.into_iter().collect();
         self.validate_inputs(&supplied)?;
+
+        // Held for the whole of this call, on purpose. Each `&mut Value` in here
+        // is what makes the exclusive borrow of a pre-allocated output *real*:
+        // ONNX Runtime writes into that tensor's buffer during `Run`, and this
+        // `Vec` is what stops any other Rust path -- a live `try_view`, a
+        // `try_view_mut`, a second `run_into` -- from being alive at the same
+        // time. `drop(preallocated)` after the output loop below keeps the
+        // borrow alive past the `Run` call, rather than letting NLL end it at
+        // its last syntactic use.
+        let preallocated: Vec<(&str, &mut Value)> = outputs.into_iter().collect();
+        let lent = self.validate_preallocated_outputs(&preallocated)?;
 
         // OWNED, not `into_raw`d. `CString::as_ptr` borrows, so the pointers
         // handed to `Run` stay valid exactly as long as this `Vec` -- and this
@@ -710,6 +898,9 @@ impl<'a> Session<'a> {
             output_names.iter().map(|n| n.as_ptr()).collect();
 
         let mut slots = OutputSlots::new(self.outputs.len());
+        for (index, value_ptr) in lent {
+            slots.lend(index, value_ptr);
+        }
 
         // SAFETY: `self.session_ptr` is the live `OrtSession` this `Session`
         // owns; only `Drop` releases it and `self` is borrowed for this call.
@@ -722,9 +913,12 @@ impl<'a> Session<'a> {
         // that no `?` between here and the return can drop early -- and each
         // `len` is exactly the array it describes.
         // `slots.as_mut_ptr()` points at `self.outputs.len()` writable slots,
-        // matching `output_name_ptrs.len()`, and starts as all-null, which the C
-        // API documents as the "allocate them for me" form
-        // (onnxruntime_c_api.h:1418-1420).
+        // matching `output_name_ptrs.len()`. A slot the caller did not
+        // pre-allocate is null, which the C API documents as the "allocate them
+        // for me" form (onnxruntime_c_api.h:1418-1420); a pre-allocated one
+        // holds an `OrtValue` owned by a `Value` that `preallocated` borrows
+        // mutably for this whole call, so it cannot be released or moved while
+        // the runtime is writing into it.
         let status = unsafe {
             api.Run.unwrap()(
                 self.session_ptr,
@@ -742,12 +936,25 @@ impl<'a> Session<'a> {
         // again after ownership transfers here.
         //
         // The `?` here is the failed-inference path. `slots` releases whatever
-        // the runtime managed to write before failing, and `input_names` /
-        // `output_names` are reclaimed by their own `Drop`.
+        // the runtime managed to allocate into a slot **it** owns before
+        // failing, and leaves every slot the caller lent alone -- which is what
+        // makes this path safe with pre-allocated outputs rather than a double
+        // free. `input_names` / `output_names` are reclaimed by their own `Drop`,
+        // and `preallocated` keeps the caller's buffers borrowed until the end of
+        // this frame on the error path as much as on the success one.
         unsafe { status_to_result(status) }.map_err(OrtError::Run)?;
 
+        let mut names: Vec<String> = Vec::with_capacity(self.outputs.len());
         let mut values: Vec<Value> = Vec::with_capacity(self.outputs.len());
         for i in 0..self.outputs.len() {
+            // A slot the caller pre-allocated is skipped, and skipped for the
+            // same reason `OutputSlots::drop` does not release it: the caller's
+            // `Value` already owns that `OrtValue`, and building a second
+            // `Value` over it here would be the same double free by a different
+            // route. The result the caller wants is in their own buffer.
+            if let SlotOwner::Caller(_) = slots.owner(i) {
+                continue;
+            }
             // Taking the slot leaves null behind, so ownership is in exactly one
             // place at every instant: either the slot (released by
             // `OutputSlots::drop`) or the `Value` (released by `Value::drop`).
@@ -755,19 +962,23 @@ impl<'a> Session<'a> {
                 OrtError::PointerShouldNotBeNull(format!("Run output {}", self.outputs[i].name))
             })?;
             // SAFETY: `ptr` is a non-null `OrtValue` that `Run` reported success
-            // for and allocated into slot `i`. `slots.take` removed it from the
-            // slot, so nothing else releases it; ownership moves into the
-            // `Value`, whose `Drop` releases it exactly once. If the `?` above
-            // fires on a later slot, the `Value`s already built here are dropped
-            // with `values`, and the slots not yet taken are dropped with
-            // `slots`.
+            // for and allocated into slot `i` -- allocated, not lent, because
+            // the branch above already excluded every borrowed slot.
+            // `slots.take` removed it from the slot, so nothing else releases
+            // it; ownership moves into the `Value`, whose `Drop` releases it
+            // exactly once. If the `?` above fires on a later slot, the `Value`s
+            // already built here are dropped with `values`, and the slots not
+            // yet taken are dropped with `slots`.
             values.push(unsafe { Value::from_run_output(ptr) });
+            names.push(self.outputs[i].name.clone());
         }
 
-        Ok(Outputs::new(
-            self.outputs.iter().map(|o| o.name.clone()).collect(),
-            values,
-        ))
+        // The caller's output buffers stay exclusively borrowed until here --
+        // past the `Run` that wrote into them and past every slot read above --
+        // rather than until whichever earlier line NLL would otherwise pick.
+        drop(preallocated);
+
+        Ok(Outputs::new(names, values))
     }
 
     /// Checks the supplied inputs against the model's declared inputs.
@@ -832,35 +1043,222 @@ impl<'a> Session<'a> {
             None => Ok(()),
         }
     }
+
+    /// Checks the caller's pre-allocated output buffers against the model's
+    /// declared outputs, and resolves each to the slot index it belongs in.
+    ///
+    /// The mirror of [`validate_inputs`](Self::validate_inputs), with one
+    /// structural difference: an *input* must be supplied for every declaration,
+    /// while an output buffer is optional per output -- so there is no
+    /// "missing output" check, only "not one of ours", "supplied twice", and
+    /// "does not fit".
+    ///
+    /// The checks are worth doing here rather than leaving to the runtime for
+    /// the reason every early check in this file is: the runtime's rejection is
+    /// correct but arrives with a message about a node, and for an output whose
+    /// declared dimensions are all concrete it arrives *before execution* with a
+    /// different message than for a dynamic one. Naming the buffer, the shape it
+    /// has and the shape the model declares is a better answer than either.
+    ///
+    /// What it cannot check is a **dynamic** dimension. The model declares
+    /// `None` there and the extent is decided by the inputs of the run that has
+    /// not started; those are left to the runtime, which reports them as
+    /// [`OrtError::Run`].
+    ///
+    /// Returns `(slot index, OrtValue)` pairs. The pointers are borrowed, not
+    /// transferred: each belongs to a [`Value`] the caller holds and `supplied`
+    /// keeps mutably borrowed for the whole run.
+    fn validate_preallocated_outputs(
+        &self,
+        supplied: &[(&str, &mut Value)],
+    ) -> Result<Vec<(usize, *mut sys::OrtValue)>> {
+        let mut lent: Vec<(usize, *mut sys::OrtValue)> = Vec::with_capacity(supplied.len());
+        let mut given = vec![false; self.outputs.len()];
+
+        for (name, value) in supplied {
+            let index = self
+                .outputs
+                .iter()
+                .position(|output| output.name == *name)
+                .ok_or_else(|| OrtError::UndeclaredOutput {
+                    name: (*name).to_owned(),
+                    available: self.outputs.iter().map(|o| o.name.clone()).collect(),
+                })?;
+
+            if given[index] {
+                return Err(OrtError::DuplicateOutput {
+                    name: (*name).to_owned(),
+                });
+            }
+            given[index] = true;
+
+            let declared = &self.outputs[index];
+
+            // Element type first: a buffer of the wrong type is wrong whatever
+            // its shape, and reporting the shape mismatch of an `f64` buffer
+            // handed to an `f32` output would name the less wrong thing.
+            let actual_type = value.element_type()?;
+            if actual_type != declared.output_type {
+                error!(
+                    "Output {:?}: buffer holds {:?}, the model declares {:?}",
+                    name, actual_type, declared.output_type
+                );
+                return Err(OrtError::OutputTypeMismatch {
+                    name: (*name).to_owned(),
+                    actual: actual_type,
+                    expected: declared.output_type,
+                });
+            }
+
+            let actual = value.shape()?;
+            let compatible = actual.len() == declared.dimensions.len()
+                && actual
+                    .iter()
+                    .zip(declared.dimensions.iter())
+                    .all(|(actual, declared)| match declared {
+                        None => true,
+                        Some(expected) => *actual >= 0 && *actual as u64 == u64::from(*expected),
+                    });
+            if !compatible {
+                error!(
+                    "Output {:?}: buffer shape {:?} does not match the model's {:?}",
+                    name, actual, declared.dimensions
+                );
+                return Err(OrtError::OutputShapeMismatch {
+                    name: (*name).to_owned(),
+                    actual,
+                    expected: declared.dimensions.clone(),
+                });
+            }
+
+            // LAST, deliberately, and for the same reason `try_view_mut` puts the
+            // identical rule last: it is the one check that is about *who owns
+            // the bytes* rather than about whether the buffer fits, so putting it
+            // first would report "the runtime allocated this" for a buffer whose
+            // shape or type was the wronger thing. Ordering it here costs one
+            // branch on an error path and keeps every other error observable.
+            if !value.owns_its_buffer() {
+                return Err(OrtError::RuntimeOwnedOutputBuffer {
+                    name: (*name).to_owned(),
+                });
+            }
+
+            lent.push((index, value.as_ptr()));
+        }
+
+        Ok(lent)
+    }
+}
+
+/// The "no pre-allocated outputs" argument for `Session::run_inner`.
+///
+/// Written once, here, rather than spelled at each call site: an empty array
+/// literal cannot tell inference what its item type is, and the two callers that
+/// need one would otherwise each carry a turbofish that could drift from the
+/// other.
+fn no_preallocated_outputs<'o>() -> impl Iterator<Item = (&'o str, &'o mut Value)> {
+    std::iter::empty()
+}
+
+/// Who owns the `OrtValue` a slot holds, and therefore who releases it.
+///
+/// `Run` accepts both forms in the same array -- "an array of nullptr values, in
+/// this case ::OrtValue objects will be allocated and pointers to them will be
+/// set into the `outputs` array" (`onnxruntime_c_api.h:1418-1420`) -- so the
+/// array cannot say, by itself, which of the two a non-null entry is. This
+/// records it per slot, because the answer decides whether releasing the entry
+/// is correct or a double free.
+#[derive(Clone, Copy, Debug)]
+enum SlotOwner {
+    /// The slot was handed to `Run` as null, so whatever is there afterwards was
+    /// allocated by the runtime *for this guard*. [`OutputSlots`] releases it,
+    /// unless [`OutputSlots::take`] has moved it into a [`Value`] first.
+    Run,
+    /// The slot was pre-filled with an `OrtValue` that a caller-held [`Value`]
+    /// owns. This guard only *lends* it to `Run` for the duration of one call
+    /// and must never release it: the caller's `Value::drop` is the single
+    /// release, and a second one here would be a double free.
+    ///
+    /// Carries the pointer that was lent, so [`Drop`] can tell a slot that is
+    /// still the caller's from one the runtime replaced.
+    Caller(*mut sys::OrtValue),
 }
 
 /// The `OrtValue` slots `Run` writes its outputs into.
 ///
-/// `Run` takes "an array of nullptr values, in this case ::OrtValue objects will
-/// be allocated and pointers to them will be set into the `outputs` array"
-/// (`onnxruntime_c_api.h:1418-1420`). Nothing in the C API says a *failing* `Run`
-/// leaves that array untouched, and the parameter is annotated
-/// `_Inout_updates_all_` (`:1428`) -- so whatever the runtime wrote has to be
-/// released even when the call reports failure.
+/// Nothing in the C API says a *failing* `Run` leaves that array untouched, and
+/// the parameter is annotated `_Inout_updates_all_` (`:1428`) -- so whatever the
+/// runtime allocated has to be released even when the call reports failure.
 ///
-/// [`Drop`] releases every slot still holding a pointer, which covers the `?` on
-/// `Run`'s own status, the `?` on a null slot, and unwinding. A slot handed to a
-/// [`Value`] is nulled first, so exactly one owner exists at every instant.
-struct OutputSlots(Vec<*mut sys::OrtValue>);
+/// [`Drop`] releases every slot **this guard owns** and still holds a pointer
+/// for, which covers the `?` on `Run`'s own status, the `?` on a null slot, and
+/// unwinding. A slot handed to a [`Value`] is nulled first, so exactly one owner
+/// exists at every instant.
+///
+/// # Why the ownership tag exists
+///
+/// Before it did, `Drop` released *every* non-null slot. That was correct only
+/// because every slot was always null on entry, which the constructor
+/// hard-coded. A caller-owned pre-allocated output makes the same loop release
+/// an `OrtValue` this crate does not own, on top of the release the caller's own
+/// [`Value`] performs -- a double free, and one caused by this crate rather than
+/// by the runtime: ONNX Runtime 1.28.0 leaves a caller-supplied slot completely
+/// alone across four measured failure classes (pre-execution rejection,
+/// mid-execution kernel error, output-shape rejection, and termination), with
+/// zero `Free` calls through a caller-supplied `OrtAllocator`.
+struct OutputSlots {
+    /// The array `Run` is handed. Exactly `owners.len()` entries.
+    slots: Vec<*mut sys::OrtValue>,
+    /// Parallel to `slots`: who owns entry `i`.
+    owners: Vec<SlotOwner>,
+}
 
 impl OutputSlots {
+    /// `count` slots, all null, all owned by this guard -- the plain
+    /// "allocate them for me" form.
     fn new(count: usize) -> Self {
-        OutputSlots(vec![std::ptr::null_mut(); count])
+        OutputSlots {
+            slots: vec![std::ptr::null_mut(); count],
+            owners: vec![SlotOwner::Run; count],
+        }
+    }
+
+    /// Pre-fills slot `index` with an `OrtValue` the **caller** owns.
+    ///
+    /// Safe, and completely so: this only stores a pointer, and the tag it
+    /// stores alongside is precisely what stops [`Drop`] from ever dereferencing
+    /// or releasing it. What the caller must guarantee is not a safety
+    /// precondition of this function but of the `Run` call that follows -- that
+    /// `value` stays alive for it -- and that is discharged by `run_inner`
+    /// holding the `&mut Value` it came from for the whole call.
+    fn lend(&mut self, index: usize, value: *mut sys::OrtValue) {
+        self.slots[index] = value;
+        self.owners[index] = SlotOwner::Caller(value);
     }
 
     fn as_mut_ptr(&mut self) -> *mut *mut sys::OrtValue {
-        self.0.as_mut_ptr()
+        self.slots.as_mut_ptr()
+    }
+
+    /// Whether slot `index` belongs to this guard or to the caller.
+    fn owner(&self, index: usize) -> SlotOwner {
+        self.owners[index]
     }
 
     /// Removes slot `index`, leaving null behind so [`Drop`] will not release it
     /// a second time.
+    ///
+    /// Only meaningful for a [`SlotOwner::Run`] slot: a borrowed one is not this
+    /// guard's to hand on, and taking it would move a second owner into a
+    /// [`Value`]. Callers filter on [`owner`](Self::owner) first; the
+    /// `debug_assert` is there so a future one that forgets says so loudly in
+    /// the test suite rather than double-freeing in release.
     fn take(&mut self, index: usize) -> *mut sys::OrtValue {
-        std::mem::replace(&mut self.0[index], std::ptr::null_mut())
+        debug_assert!(
+            matches!(self.owners[index], SlotOwner::Run),
+            "output slot {index} is the caller's; taking it would create a second owner"
+        );
+        std::mem::replace(&mut self.slots[index], std::ptr::null_mut())
     }
 }
 
@@ -870,26 +1268,65 @@ impl Drop for OutputSlots {
         // so the library already loaded; if the vtable is somehow unreachable
         // there is nothing to release through, and reporting beats panicking in
         // a destructor.
-        match api() {
-            Ok(api) => {
-                if let Some(release) = api.ReleaseValue {
-                    for slot in self.0.iter_mut() {
-                        if !slot.is_null() {
-                            // SAFETY: a non-null slot holds an `OrtValue` that
-                            // `Run` allocated and nothing else owns -- a slot
-                            // taken by `take` was nulled, and this loop nulls
-                            // each slot as it releases it, so no pointer is
-                            // released twice.
-                            unsafe { release(*slot) };
-                            *slot = std::ptr::null_mut();
+        //
+        // Resolved before the loop rather than wrapping it, so that a borrowed
+        // slot's invariant is still checked when there is nothing to release
+        // through.
+        let release = match api() {
+            Ok(api) => api.ReleaseValue,
+            Err(e) => {
+                error!(
+                    "Cannot reach the ONNX Runtime API to release the run outputs: {}",
+                    e
+                );
+                None
+            }
+        };
+
+        for (slot, owner) in self.slots.iter_mut().zip(self.owners.iter()) {
+            match *owner {
+                SlotOwner::Caller(lent) => {
+                    // Not released, on purpose: the caller's `Value` owns this
+                    // `OrtValue` and releases it exactly once.
+                    //
+                    // The comparison is not decoration. If ONNX Runtime ever
+                    // *replaced* a caller's slot, the replacement would be an
+                    // `OrtValue` nobody releases -- a leak. Leaking is the
+                    // deliberate choice over the alternative, because releasing
+                    // it would mean guessing whether the runtime had already
+                    // released the caller's original, and guessing wrong there
+                    // is the double free this type exists to prevent. It is
+                    // reported rather than swallowed.
+                    if *slot != lent {
+                        error!(
+                            "ONNX Runtime replaced a borrowed output slot ({:?} -> {:?}); \
+                             the replacement is leaked rather than released, because releasing \
+                             it could double-free the caller's value",
+                            lent, *slot
+                        );
+                    }
+                    *slot = std::ptr::null_mut();
+                }
+                SlotOwner::Run => {
+                    // Written as nested `if`s rather than a let-chain: let-chains
+                    // need Rust 1.88 and this workspace's declared MSRV is 1.85
+                    // (`Cargo.toml:20`).
+                    if let Some(release) = release {
+                        if slot.is_null() {
+                            continue;
                         }
+                        // SAFETY: this slot was handed to `Run` as null, so a
+                        // non-null value in it is an `OrtValue` the runtime
+                        // allocated for this guard and nothing else owns -- a
+                        // slot taken by `take` was nulled, and this loop nulls
+                        // each slot as it releases it, so no pointer is released
+                        // twice. A slot the caller lent takes the other arm and
+                        // is never reached here.
+                        unsafe { release(*slot) };
+                        *slot = std::ptr::null_mut();
                     }
                 }
             }
-            Err(e) => error!(
-                "Cannot reach the ONNX Runtime API to release the run outputs: {}",
-                e
-            ),
         }
     }
 }
@@ -1325,5 +1762,337 @@ mod dangerous {
                 .map(|d| u32::try_from(d).ok())
                 .collect(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Who releases an output slot -- measured, not assumed.
+    //!
+    //! These tests exist because the property they check is invisible from
+    //! outside the crate. `OutputSlots` is private, its `Drop` calls a C function
+    //! that returns nothing, and the difference between "released the caller's
+    //! value" and "did not" is not observable through the public API at all: a
+    //! released `OrtValue` still compares equal to itself, and reading one back
+    //! after a double free is undefined rather than reportable.
+    //!
+    //! # The instrument
+    //!
+    //! A caller-supplied `OrtAllocator` whose `Free` callback counts. The tensor
+    //! is built with `CreateTensorAsOrtValue` through it, so `ReleaseValue` on
+    //! that tensor fires the counter exactly once -- which turns "was it
+    //! released?" into an integer this frame can read. It is the same instrument
+    //! T2-00 and T2-02 used to measure what ONNX Runtime does to a caller's slot
+    //! on a failing `Run`, pointed here at what *this crate* does to one.
+    //!
+    //! # Why no test here double-frees
+    //!
+    //! Each test reads the counter **before** it releases anything itself. At
+    //! that instant the guard has dropped and nothing else has run, so a count of
+    //! 1 means the guard released a value it does not own -- a complete
+    //! observation of the defect, taken one step before the second release that
+    //! would make it undefined behaviour. If the assertion fires, the test panics
+    //! and the explicit `ReleaseValue` below it never runs: the value leaks, and
+    //! a leak in a failing test is the correct trade against corrupting the heap
+    //! of the process that has to report it.
+    //!
+    //! [`the_counter_fires_when_a_value_really_is_released`] is the control. Its
+    //! job is to make `frees == 0` mean something: without it, a dead counter
+    //! and a correct `Drop` would be indistinguishable.
+
+    use std::{
+        alloc::Layout,
+        ptr,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use super::*;
+    use crate::memory::MemoryInfo;
+
+    /// Bytes reserved ahead of every block so `Free` can rebuild the `Layout`.
+    ///
+    /// 64 rather than 8 so the pointer handed to ONNX Runtime keeps 64-byte
+    /// alignment, which is what its own CPU allocator provides.
+    const HEADER: usize = 64;
+
+    /// A caller-supplied `OrtAllocator` that counts what is done with it.
+    ///
+    /// `#[repr(C)]` with `base` first is load-bearing: ONNX Runtime is handed
+    /// `&mut base` and passes it back as `this_`, so casting `this_` to
+    /// `*const CountingAllocator` is only valid because the two share an address.
+    #[repr(C)]
+    struct CountingAllocator {
+        base: sys::OrtAllocator,
+        allocs: AtomicUsize,
+        frees: AtomicUsize,
+        info: *const sys::OrtMemoryInfo,
+    }
+
+    /// # Safety
+    ///
+    /// The returned pointer must be freed only by [`header_free`].
+    unsafe fn header_alloc(size: usize) -> *mut c_void {
+        let Ok(layout) = Layout::from_size_align(size + HEADER, HEADER) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: `layout` has a non-zero size, since `HEADER` is 64.
+        let base = unsafe { std::alloc::alloc(layout) };
+        if base.is_null() {
+            return ptr::null_mut();
+        }
+        // SAFETY: `base` points at `size + HEADER` writable bytes aligned to 64,
+        // so the first `size_of::<usize>()` of them are a valid place for the
+        // length, and `base + HEADER` is in bounds.
+        unsafe {
+            base.cast::<usize>().write(size);
+            base.add(HEADER).cast::<c_void>()
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `p` must be null or a pointer [`header_alloc`] returned that has not been
+    /// freed.
+    unsafe fn header_free(p: *mut c_void) {
+        if p.is_null() {
+            return;
+        }
+        // SAFETY: by this function's contract `p` came from `header_alloc`, so
+        // `p - HEADER` is the start of that allocation and the size it wrote is
+        // still there.
+        unsafe {
+            let base = p.cast::<u8>().sub(HEADER);
+            let size = base.cast::<usize>().read();
+            let layout = Layout::from_size_align(size + HEADER, HEADER)
+                .expect("the layout that allocated this block is representable");
+            std::alloc::dealloc(base, layout);
+        }
+    }
+
+    unsafe extern "C" fn ca_alloc(this_: *mut sys::OrtAllocator, size: usize) -> *mut c_void {
+        // SAFETY: ONNX Runtime only ever passes back the pointer it was given,
+        // which is `&mut CountingAllocator::base`; `base` is the first field of a
+        // `#[repr(C)]` struct, so that address is the struct's address. The
+        // struct outlives every value allocated through it, which is what the C
+        // API requires of a caller-supplied allocator.
+        let me = unsafe { &*this_.cast::<CountingAllocator>() };
+        me.allocs.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: the result is only ever released through `ca_free`, which calls
+        // `header_free`.
+        unsafe { header_alloc(size) }
+    }
+
+    unsafe extern "C" fn ca_free(this_: *mut sys::OrtAllocator, p: *mut c_void) {
+        // SAFETY: as in `ca_alloc`.
+        let me = unsafe { &*this_.cast::<CountingAllocator>() };
+        me.frees.fetch_add(1, Ordering::SeqCst);
+        // SAFETY: ONNX Runtime passes back a pointer this allocator returned from
+        // `ca_alloc`, i.e. from `header_alloc`, and does so once per block.
+        unsafe { header_free(p) };
+    }
+
+    unsafe extern "C" fn ca_info(this_: *const sys::OrtAllocator) -> *const sys::OrtMemoryInfo {
+        // SAFETY: as in `ca_alloc`.
+        let me = unsafe { &*this_.cast::<CountingAllocator>() };
+        me.info
+    }
+
+    impl CountingAllocator {
+        fn boxed(memory_info: &MemoryInfo) -> Box<Self> {
+            Box::new(CountingAllocator {
+                base: sys::OrtAllocator {
+                    version: sys::ORT_API_VERSION,
+                    Alloc: Some(ca_alloc),
+                    Free: Some(ca_free),
+                    Info: Some(ca_info),
+                    // Same signature as `Alloc`; ONNX Runtime falls back to
+                    // `Alloc` when this is null, so pointing both at one function
+                    // keeps the counters describing one pool.
+                    Reserve: Some(ca_alloc),
+                    GetStats: None,
+                    AllocOnStream: None,
+                    Shrink: None,
+                },
+                allocs: AtomicUsize::new(0),
+                frees: AtomicUsize::new(0),
+                info: memory_info.ptr,
+            })
+        }
+
+        fn as_ort(&mut self) -> *mut sys::OrtAllocator {
+            &raw mut self.base
+        }
+
+        fn frees(&self) -> usize {
+            self.frees.load(Ordering::SeqCst)
+        }
+
+        fn allocs(&self) -> usize {
+            self.allocs.load(Ordering::SeqCst)
+        }
+    }
+
+    /// A `[2, 3]` `f32` tensor whose storage came from `alloc`.
+    ///
+    /// Returned as a raw pointer, with no RAII wrapper, deliberately: a guard
+    /// would release it on the panic path, and the whole point is that a failing
+    /// assertion must leak rather than release a second time.
+    fn tensor_through(alloc: &mut CountingAllocator) -> *mut sys::OrtValue {
+        let shape: [i64; 2] = [2, 3];
+        let element_type: sys::ONNXTensorElementDataType = ElementType::Float.into();
+        let alloc_ptr = alloc.as_ort();
+        let mut value: *mut sys::OrtValue = ptr::null_mut();
+        // SAFETY: `alloc_ptr` is the `OrtAllocator` view of a `CountingAllocator`
+        // that outlives every value allocated through it -- it is a `Box` held by
+        // the calling test frame, which drops after the value is released.
+        // `shape` outlives the call and has exactly `shape.len()` entries, and
+        // `value` is a live out-parameter this frame owns.
+        let status = unsafe {
+            api().unwrap().CreateTensorAsOrtValue.unwrap()(
+                alloc_ptr,
+                shape.as_ptr(),
+                shape.len(),
+                element_type,
+                &mut value,
+            )
+        };
+        // SAFETY: `status` is what `CreateTensorAsOrtValue` just returned, so it
+        // is null or an `OrtStatus` this process owns and has not released, and
+        // it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.expect("CreateTensorAsOrtValue");
+        assert!(!value.is_null());
+        value
+    }
+
+    /// # Safety
+    ///
+    /// `value` must be a live `OrtValue` this process owns and has not released.
+    unsafe fn release(value: *mut sys::OrtValue) {
+        // SAFETY: `value` is live and unreleased, which is this function's own
+        // contract, and ownership ends here.
+        unsafe { api().unwrap().ReleaseValue.unwrap()(value) };
+    }
+
+    /// **The control.** Proves the counter can report a release at all.
+    ///
+    /// Without it, every `frees == 0` below would be satisfied just as well by an
+    /// allocator whose `Free` is never wired up -- an instrument that cannot
+    /// report the inconvenient answer is not evidence.
+    #[test]
+    fn the_counter_fires_when_a_value_really_is_released() {
+        let memory_info = MemoryInfo::new(AllocatorType::Device, MemType::Default).unwrap();
+        let mut alloc = CountingAllocator::boxed(&memory_info);
+
+        let value = tensor_through(&mut alloc);
+        assert_eq!(alloc.allocs(), 1, "the tensor's storage came from us");
+        assert_eq!(alloc.frees(), 0);
+
+        // SAFETY: `value` is the live tensor `tensor_through` just built and
+        // nothing has released it.
+        unsafe { release(value) };
+        assert_eq!(
+            alloc.frees(),
+            1,
+            "ReleaseValue must reach this allocator's Free, or nothing else in \
+             this module is measuring anything"
+        );
+    }
+
+    /// **The falsification.** A slot the caller lent must outlive the guard.
+    ///
+    /// Under the pre-T2-04 `Drop` -- which released *every* non-null slot -- the
+    /// assertion below reads 1 instead of 0. That is the double free, caught one
+    /// step before it becomes one: at that point the caller's value has been
+    /// released once, wrongly, and this test has not yet released it itself.
+    #[test]
+    fn a_borrowed_output_slot_is_not_released_by_the_guard() {
+        let memory_info = MemoryInfo::new(AllocatorType::Device, MemType::Default).unwrap();
+        let mut alloc = CountingAllocator::boxed(&memory_info);
+
+        let value = tensor_through(&mut alloc);
+        assert_eq!(alloc.frees(), 0);
+
+        // Two slots, one lent and one left for the runtime, so the guard has to
+        // distinguish them rather than take a blanket decision.
+        let mut slots = OutputSlots::new(2);
+        slots.lend(0, value);
+        assert!(matches!(slots.owner(0), SlotOwner::Caller(p) if p == value));
+        assert!(matches!(slots.owner(1), SlotOwner::Run));
+        drop(slots);
+
+        assert_eq!(
+            alloc.frees(),
+            0,
+            "the guard released an OrtValue it only borrowed -- that is the \
+             double free T2-04 exists to remove, and the caller's Value would \
+             have released it a second time"
+        );
+
+        // Only now, and only because the assertion above held.
+        //
+        // SAFETY: the guard has dropped without releasing this value (just
+        // asserted), so it is still live and this process still owns it.
+        unsafe { release(value) };
+        assert_eq!(
+            alloc.frees(),
+            1,
+            "the caller's own release is the single release of a lent value"
+        );
+    }
+
+    /// The other half: what the guard *does* own, it still releases.
+    ///
+    /// A fix that made `Drop` release nothing would satisfy the falsification
+    /// above and leak every output of every failed run. This is what stops that
+    /// from being a passing answer.
+    #[test]
+    fn a_runtime_owned_slot_is_still_released_by_the_guard() {
+        let memory_info = MemoryInfo::new(AllocatorType::Device, MemType::Default).unwrap();
+        let mut alloc = CountingAllocator::boxed(&memory_info);
+
+        let value = tensor_through(&mut alloc);
+
+        // Written straight into the array, without `lend`, which is exactly the
+        // shape of what `Run` does to a null slot it allocated into.
+        let mut slots = OutputSlots::new(1);
+        slots.slots[0] = value;
+        assert!(matches!(slots.owner(0), SlotOwner::Run));
+        drop(slots);
+
+        assert_eq!(
+            alloc.frees(),
+            1,
+            "a slot the runtime allocated into is the guard's to release, and a \
+             failed Run has nowhere else to release it from"
+        );
+    }
+
+    /// `take` moves ownership out, and the guard must then release nothing.
+    ///
+    /// This is the successful-run path: every `Run`-owned slot becomes a `Value`,
+    /// and the `Value`'s own `Drop` is the single release.
+    #[test]
+    fn a_taken_slot_is_released_once_by_whoever_took_it() {
+        let memory_info = MemoryInfo::new(AllocatorType::Device, MemType::Default).unwrap();
+        let mut alloc = CountingAllocator::boxed(&memory_info);
+
+        let value = tensor_through(&mut alloc);
+
+        let mut slots = OutputSlots::new(1);
+        slots.slots[0] = value;
+        let taken = slots.take(0);
+        assert_eq!(taken, value);
+        drop(slots);
+
+        assert_eq!(
+            alloc.frees(),
+            0,
+            "a taken slot was nulled, so the guard has nothing left to release"
+        );
+
+        // SAFETY: `take` nulled the slot and the guard has dropped without
+        // releasing anything, so this value is live and unreleased.
+        unsafe { release(taken) };
+        assert_eq!(alloc.frees(), 1);
     }
 }

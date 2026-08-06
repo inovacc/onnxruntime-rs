@@ -546,6 +546,20 @@ impl Value {
         }
     }
 
+    /// Whether the bytes behind this tensor are an allocation *this* `Value`
+    /// made, rather than one the runtime made.
+    ///
+    /// The single question behind two restrictions, asked in one place so they
+    /// cannot drift apart: [`try_view_mut`](Self::try_view_mut) will not hand out
+    /// a mutable view of a runtime-allocated buffer, and
+    /// [`Session::run_into`](crate::session::Session::run_into) will not hand one
+    /// to `Run` as an output slot. Both refuse for the same reason -- nothing in
+    /// the C API says two `OrtValue`s never share one buffer -- and neither is a
+    /// claim that a particular tensor does alias.
+    pub(crate) fn owns_its_buffer(&self) -> bool {
+        self._buffer.is_some()
+    }
+
     /// The `OrtValue` this `Value` owns, for handing to the C API as an *input*.
     ///
     /// Borrowed, never transferred: the returned pointer is only valid while
@@ -739,7 +753,7 @@ impl Value {
         // it last costs one branch on an error path and keeps every shared
         // check's error observable on both paths, which is what
         // `tests::try_view_mut_rejects_everything_try_view_rejects` asserts.
-        if self._buffer.is_none() {
+        if !self.owns_its_buffer() {
             return Err(OrtError::RuntimeOwnedBuffer);
         }
 

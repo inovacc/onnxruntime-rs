@@ -24,6 +24,21 @@ use crate::{
 /// Every [`Value`] here owns its `OrtValue`, so dropping the `Outputs` releases
 /// all of them.
 ///
+/// # What "the values one run produced" means for a pre-allocated run
+///
+/// [`Session::run`](crate::session::Session::run) fills this with every output
+/// the model declares. [`Session::run_into`](crate::session::Session::run_into)
+/// fills it with the outputs **the runtime allocated** — i.e. the ones the
+/// caller did not supply a buffer for — still in model order and still under the
+/// model's own names.
+///
+/// That is not a weakening of the invariant above but the thing that preserves
+/// it: an output the caller pre-allocated is already owned by the caller's own
+/// [`Value`], and putting it here as well would mean two owners for one
+/// `OrtValue`. What this type guarantees is that every `Value` in it owns what
+/// it holds; a set that is empty because the caller pre-allocated everything
+/// still satisfies that.
+///
 /// # Example
 ///
 /// ```no_run
