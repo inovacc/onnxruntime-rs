@@ -1,6 +1,6 @@
 # onnxruntime-rs
 
-<!-- rev:008 (RFC 3339) 2026-08-06T18:07:18Z -->
+<!-- rev:009 (RFC 3339) 2026-08-06T20:37:47Z -->
 
 Rust bindings to [Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime)
 C API, targeting **ONNX Runtime 1.28.0**.
@@ -311,6 +311,9 @@ correct — they are machine results, not a substitute for review.
 
 ## Further reading
 
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — what shipped, what is deferred by
+  decision, what is asserted rather than proven, and the scope of the remaining
+  execution-provider work
 - [`docs/BUGS.md`](docs/BUGS.md) — defects, kept after they are fixed
 - [`docs/ISSUES.md`](docs/ISSUES.md) — limitations accepted on purpose
 - [`docs/BACKLOG.md`](docs/BACKLOG.md) — deferred work
