@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:006 (RFC 3339) 2026-08-06T07:32:35Z -->
+<!-- rev:007 (RFC 3339) 2026-08-06T08:16:58Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -163,23 +163,42 @@ layout, which this project has no control over.
 
 ### Mitigation
 
-Enable Windows long-path support before initialising the submodule:
+Enabling Windows long-path support **reduces but does not eliminate** the
+dirty checkout — it is not a fix, and should not be read as one.
 
 ```powershell
 git config --global core.longpaths true
 ```
 
-This must be set **before** the checkout to take effect; if the submodule is
-already dirty, re-run `git submodule update --init third_party/onnxruntime`
-(or `git submodule deinit -f third_party/onnxruntime` first, then re-init)
-after setting it. `.gitmodules` also sets `shallow = true`, which reduces
-total transfer but does not by itself change which paths are long.
+`core.longpaths` also needs the OS-level `LongPathsEnabled` registry setting
+(`HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem`) to have any effect past
+260 characters. A second, independent fresh-clone verification
+(`.superpowers/sdd/fresh-clone-verification-plan2.md`, 2026-08-06) had **both**
+settings already active before the submodule was ever initialised —
+`core.longpaths` was already `true` and `LongPathsEnabled` was already `1` —
+and the submodule was still left dirty: **626 files** unchecked-out, *more*
+than the 531 this entry's own first measurement cites above. The likely
+reason (not confirmed, offered as a hypothesis) is that `LongPathsEnabled`
+only extends the Win32 `MAX_PATH` limit for applications whose manifest
+declares `longPathAware`, and Git for Windows' own checkout machinery may not
+consistently benefit from the registry setting the way that might suggest.
 
-**Build and tests are unaffected either way.** `cargo build` and `cargo test
--p onnxruntime-sys` only read the shallow `include/.../session/` header
-paths, which check out successfully regardless of this issue — confirmed
-during the same verification run that found it (20/20 tests passed against a
-submodule left dirty by this exact failure).
+If the submodule is already dirty, re-running `git submodule update --init
+third_party/onnxruntime` (or `git submodule deinit -f third_party/onnxruntime`
+first, then re-init) after setting `core.longpaths` may recover some of the
+files, but reaching a fully clean `git status` is not guaranteed. `.gitmodules`
+also sets `shallow = true`, which reduces total transfer but does not by
+itself change which paths are long.
+
+**Build and tests are unaffected either way, mitigation applied or not.**
+`cargo build` and `cargo test` (both `-p onnxruntime-sys` and `--workspace`)
+only ever read the shallow `include/onnxruntime/core/session/` header paths,
+which check out successfully regardless of this issue — confirmed on both
+verification runs (20/20 tests passed on the first run, then 72 passed / 0
+failed / 2 ignored on the second) against a submodule left dirty by this
+exact failure. **A dirty `git status` on `third_party/onnxruntime` after
+setup is therefore expected on Windows and is not, by itself, a sign of a
+broken checkout.**
 
 ---
 

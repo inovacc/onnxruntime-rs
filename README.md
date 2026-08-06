@@ -1,6 +1,6 @@
 # onnxruntime-rs
 
-<!-- rev:005 (RFC 3339) 2026-08-06T07:32:35Z -->
+<!-- rev:006 (RFC 3339) 2026-08-06T08:16:58Z -->
 
 Rust bindings to [Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime)
 C API, targeting **ONNX Runtime 1.28.0**.
@@ -228,6 +228,47 @@ one would reintroduce the link-time dependency this design removes, and
 [`rust-toolchain.toml`](rust-toolchain.toml) pins 1.96.0 with `rustfmt` and
 `clippy`. The workspace declares `rust-version = "1.85"` as its MSRV (edition
 2024's floor) and `resolver = "3"`.
+
+## Gates
+
+These five commands are expected to pass clean on this branch. There is no CI
+here, by standing project decision, so nothing runs them for you — a
+newcomer who only follows "Setup" above will build and test but never learn
+that `clippy`, `fmt` and `audit` are expected to pass too. If you change
+something, run all five; a failure is a regression to chase down, not
+pre-existing noise.
+
+```powershell
+cargo build --workspace                 # -> 0
+cargo test --workspace                  # -> 0
+cargo clippy --workspace --all-targets  # -> 0  (unsafe_op_in_unsafe_fn and
+                                         #        clippy::undocumented_unsafe_blocks
+                                         #        are deny)
+cargo fmt --all --check                 # -> 0
+cargo audit                             # -> 0
+```
+
+Two things to read accurately, not just the exit codes:
+
+- **`cargo audit` exits non-zero only for `type = "vulnerability"`.**
+  `unmaintained`, `unsound` and `notice` advisories are informational and do
+  **not** affect the exit code, so "`cargo audit` exits 0" is not the same
+  claim as "there are no advisories" — a reader checking dependency health
+  has to read the advisory *list*, not the exit code. This branch had exactly
+  that situation: a `paste` `unmaintained` advisory (RUSTSEC-2024-0436) sat in
+  the dependency graph while `cargo audit` still read 0, until the dependency
+  that dragged it in (`image`'s default AVIF/OpenEXR features, pulled in via
+  `ravif`/`exr`) was trimmed.
+- **`clippy::undocumented_unsafe_blocks` is a clippy `restriction` lint**, so
+  `deny`ing it in `[workspace.lints]` is only enforced when someone actually
+  runs `cargo clippy` — `cargo build` does not invoke clippy at all.
+  `unsafe_op_in_unsafe_fn` is a rustc lint and does fire on plain `cargo
+  build`. Since there is no CI here, the clippy half of this gate is a
+  convention that has to be run by hand, not something enforced
+  automatically on every change.
+
+None of this is a claim that a clean run of these five means the crate is
+correct — they are machine results, not a substitute for review.
 
 ## Further reading
 
