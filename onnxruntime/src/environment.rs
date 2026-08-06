@@ -270,10 +270,29 @@ impl EnvBuilder {
     }
 }
 
+/// The lock that serialises every test which builds an [`Environment`].
+///
+/// [`tests::env_is_initialized`] asserts that the process-global environment is
+/// **not** initialised before it builds one, so any test elsewhere in the crate
+/// that holds an `Environment` at the same time would make it fail. Unit tests
+/// all run in one process, so that is a real race rather than a theoretical one.
+///
+/// It used to live inside `mod tests` and therefore covered only the three tests
+/// in this file. It is here, `pub(crate)` and still `#[cfg(test)]`, so that a
+/// unit test in another module -- `io_binding::tests`, which needs a `Session`
+/// and so needs an `Environment` -- can take the same lock instead of racing.
+/// Nothing about the three tests below changed; they take it exactly as before.
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
+    lazy_static! {
+        static ref CONCURRENT_TEST_RUN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    }
+    CONCURRENT_TEST_RUN.write().unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{RwLock, RwLockWriteGuard};
     use test_log::test;
 
     impl G_ENV {
@@ -290,28 +309,9 @@ mod tests {
         }
     }
 
-    struct ConcurrentTestRun {
-        lock: Arc<RwLock<()>>,
-    }
-
-    lazy_static! {
-        static ref CONCURRENT_TEST_RUN: ConcurrentTestRun = ConcurrentTestRun {
-            lock: Arc::new(RwLock::new(()))
-        };
-    }
-
-    impl CONCURRENT_TEST_RUN {
-        // fn run(&self) -> std::sync::RwLockReadGuard<()> {
-        //     self.lock.read().unwrap()
-        // }
-        fn single_test_run(&self) -> RwLockWriteGuard<()> {
-            self.lock.write().unwrap()
-        }
-    }
-
     #[test]
     fn env_is_initialized() {
-        let _run_lock = CONCURRENT_TEST_RUN.single_test_run();
+        let _run_lock = super::test_lock();
 
         assert!(!G_ENV.is_initialized());
         assert_eq!(G_ENV.env_ptr(), std::ptr::null_mut());
@@ -332,7 +332,7 @@ mod tests {
     #[ignore]
     #[test]
     fn sequential_environment_creation() {
-        let _concurrent_run_lock_guard = CONCURRENT_TEST_RUN.single_test_run();
+        let _concurrent_run_lock_guard = super::test_lock();
 
         let mut prev_env_ptr = G_ENV.env_ptr();
 
@@ -353,7 +353,7 @@ mod tests {
 
     #[test]
     fn concurrent_environment_creations() {
-        let _concurrent_run_lock_guard = CONCURRENT_TEST_RUN.single_test_run();
+        let _concurrent_run_lock_guard = super::test_lock();
 
         let initial_name = String::from("concurrent_environment_creation");
         let main_env = Environment::new(initial_name.clone(), LoggingLevel::Warning).unwrap();

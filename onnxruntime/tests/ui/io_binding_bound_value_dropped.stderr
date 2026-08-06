@@ -1,0 +1,9 @@
+error[E0382]: use of moved value: `value`
+  --> tests/ui/io_binding_bound_value_dropped.rs:45:10
+   |
+43 |     let value = Value::from_vec(vec![0.0f32; 6], [1, 6]).unwrap();
+   |         ----- move occurs because `value` has type `Value`, which does not implement the `Copy` trait
+44 |     binding.bind_input("input_1", value).unwrap();
+   |                                   ----- value moved here
+45 |     drop(value);
+   |          ^^^^^ value used here after move

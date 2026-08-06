@@ -91,6 +91,63 @@ pub enum OrtError {
     /// Error occurred when extracting data from an ONNX tensor into an C array to be used as an `ndarray::ArrayView`
     #[error("Failed to get tensor data: {0}")]
     GetTensorMutableData(OrtApiError),
+    /// Error occurred when creating an `OrtIoBinding` for a session.
+    #[error("Failed to create an IO binding: {0}")]
+    CreateIoBinding(OrtApiError),
+    /// Error occurred when binding a tensor to a named model input.
+    #[error("Failed to bind the input {name:?}: {source}")]
+    BindInput {
+        /// The model input the tensor was being bound to.
+        name: String,
+        /// What the runtime reported.
+        source: OrtApiError,
+    },
+    /// Error occurred when binding a tensor, or a device, to a named model
+    /// output.
+    #[error("Failed to bind the output {name:?}: {source}")]
+    BindOutput {
+        /// The model output the tensor or device was being bound to.
+        name: String,
+        /// What the runtime reported.
+        source: OrtApiError,
+    },
+    /// Error occurred when running a model through an
+    /// [`IoBinding`](crate::IoBinding).
+    ///
+    /// Distinct from [`OrtError::Run`] because the two calls are distinct and
+    /// can fail for different reasons: `RunWithBinding` additionally fails with
+    /// `ORT_INVALID_ARGUMENT` and "At least one output should be requested."
+    /// when no output is bound (`inference_session.cc:3098-3099`), which plain
+    /// `Run` cannot do -- it always requests every output the model declares.
+    #[error("Failed to run with an IO binding: {0}")]
+    RunWithBinding(OrtApiError),
+    /// Error occurred when reading the names of an `OrtIoBinding`'s bound
+    /// outputs.
+    #[error("Failed to get the bound output names: {0}")]
+    GetBoundOutputNames(OrtApiError),
+    /// Error occurred when reading the values of an `OrtIoBinding`'s bound
+    /// outputs.
+    #[error("Failed to get the bound output values: {0}")]
+    GetBoundOutputValues(OrtApiError),
+    /// The runtime reported a different number of bound output *names* than
+    /// bound output *values*.
+    ///
+    /// Unreachable in ONNX Runtime 1.28.0 -- `IOBinding::BindOutputImpl` pushes
+    /// onto `output_names_` and `outputs_` together and enforces that they stay
+    /// the same length (`IOBinding.cc:91-101`) -- and nothing this crate does
+    /// between the two reads can change either. It is reported rather than
+    /// assumed away because [`BoundOutputs`](crate::BoundOutputs) pairs the two
+    /// arrays positionally, and a future runtime that broke the lockstep would
+    /// otherwise silently mislabel every result.
+    #[error(
+        "the runtime reported {names} bound output names but {values} bound output values; they must agree"
+    )]
+    BoundOutputMismatch {
+        /// How many names `GetBoundOutputNames` reported.
+        names: usize,
+        /// How many values `GetBoundOutputValues` reported.
+        values: usize,
+    },
 
     /// Error occurred when downloading a pre-trained ONNX model from the [ONNX Model Zoo](https://github.com/onnx/models)
     #[error("Failed to download ONNX model: {0}")]
@@ -284,6 +341,11 @@ pub enum OrtError {
     /// raised **before** the run, while the caller's buffers are being matched
     /// against the graph, so "this run produced no output named ..." would be
     /// describing a run that has not happened.
+    ///
+    /// [`IoBinding::bind_output`](crate::IoBinding::bind_output) and
+    /// [`IoBinding::bind_output_to_device`](crate::IoBinding::bind_output_to_device)
+    /// raise the same variant, for the same reason and at the same point: the
+    /// name is checked against the graph before it reaches the runtime.
     #[error("the model has no output named {name:?}; its outputs are {available:?}")]
     UndeclaredOutput {
         /// The name the caller supplied a buffer under.

@@ -1,0 +1,12 @@
+error[E0505]: cannot move out of `session` because it is borrowed
+  --> tests/ui/io_binding_outlives_session.rs:40:10
+   |
+33 |     let session = environment
+   |         ------- binding `session` declared here
+...
+39 |     let mut binding = session.io_binding().unwrap();
+   |                       ------- borrow of `session` occurs here
+40 |     drop(session);
+   |          ^^^^^^^ move out of `session` occurs here
+41 |     let _ = binding.run();
+   |             ------- borrow later used here

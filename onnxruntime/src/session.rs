@@ -23,6 +23,7 @@ use crate::{
     AllocatorType, ElementType, GraphOptimizationLevel, MemType, Value, api, char_p_to_string,
     environment::Environment,
     error::{OrtApiError, OrtError, Result, assert_not_null_pointer, status_to_result},
+    io_binding::IoBinding,
     outputs::Outputs,
     run_options::RunOptions,
 };
@@ -819,6 +820,69 @@ impl<'a> Session<'a> {
         // requires. This is the same argument `run_with_options` makes, for the
         // same pointer.
         unsafe { self.run_inner(inputs, options.as_ptr(), outputs) }
+    }
+
+    /// Creates an [`IoBinding`] over this session: tensors bound once and reused
+    /// across runs.
+    ///
+    /// [`run`](Self::run) and [`run_into`](Self::run_into) already cover the
+    /// ordinary cases, output buffer reuse included, and an `IoBinding` is not a
+    /// faster spelling of either. It exists for bindings that *persist* across
+    /// runs, and for the one thing `run_into` structurally cannot express: a
+    /// single tensor serving as both an input and an output of the same run --
+    /// see [`IoBinding::bind_input_output`].
+    ///
+    /// # The borrow is not optional
+    ///
+    /// The returned binding borrows the session for its whole life, and that is
+    /// what makes it sound: ONNX Runtime's `IOBinding` holds
+    /// `const SessionState& session_state_` (`IOBinding.h:101`) -- a raw C++
+    /// reference with no refcount and no ownership -- so a binding that outlived
+    /// its session would be holding a dangling reference, and nothing in the C
+    /// API prevents it. Here the borrow checker does.
+    ///
+    /// # Errors
+    ///
+    /// * [`OrtError::CreateRunOptions`] -- the default per-run options the
+    ///   binding holds could not be created.
+    /// * [`OrtError::CreateIoBinding`] -- the runtime rejected the binding.
+    /// * [`OrtError::PointerShouldNotBeNull`] -- it reported success and handed
+    ///   back null.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use std::error::Error;
+    /// # use onnxruntime::{environment::Environment, Value};
+    /// # fn main() -> Result<(), Box<dyn Error>> {
+    /// # let environment = Environment::builder().with_name("example").build()?;
+    /// # let session = environment.new_session_builder()?.with_model_from_file("model.onnx")?;
+    /// let mut binding = session.io_binding()?;
+    /// binding.bind_input("input", Value::from_vec(vec![0.0_f32; 6], [1, 6])?)?;
+    /// binding.bind_output_to_device("output")?;
+    ///
+    /// let outputs = binding.run()?;
+    /// let scores = outputs.get("output")?.try_view::<f32>()?;
+    /// # let _ = scores;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn io_binding(&self) -> Result<IoBinding<'_>> {
+        // SAFETY: `self.session_ptr` is the live `OrtSession` this `Session`
+        // owns; only `Drop` releases it, and the `&self` this method takes is
+        // exactly the borrow the returned `IoBinding<'_>` carries -- so the
+        // session cannot be dropped while the binding exists, which is
+        // `IoBinding::new`'s stated precondition. `self.allocator_ptr` is the
+        // process-wide default allocator (`GetAllocatorWithDefaultOptions`),
+        // which outlives everything in this process and must not be freed.
+        unsafe {
+            IoBinding::new(
+                self.session_ptr,
+                self.allocator_ptr,
+                self.inputs.iter().map(|i| i.name.clone()).collect(),
+                self.outputs.iter().map(|o| o.name.clone()).collect(),
+            )
+        }
     }
 
     /// The body of [`run`](Self::run),
