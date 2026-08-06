@@ -44,7 +44,7 @@ use std::{
 
 use ndarray::Array;
 use onnxruntime::{
-    environment::Environment, GraphOptimizationLevel, LoggingLevel, OrtError, Value,
+    GraphOptimizationLevel, LoggingLevel, OrtError, Value, environment::Environment,
 };
 
 thread_local! {

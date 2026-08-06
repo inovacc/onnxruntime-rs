@@ -1,12 +1,13 @@
 [workspace]
 resolver = "3"
+# `onnxruntime` was `exclude`d from the first task of Plan 1 until the last task
+# of Plan 2: it was written against ORT 1.8 semantics and did not survive the
+# 1.28 binding regeneration. Plan 2 rebuilt it on the new foundation, so it is a
+# member again -- which is also what puts it under `[workspace.lints]` and the
+# five workspace-wide gates.
 members = [
-    "onnxruntime-sys",
-]
-# The `onnxruntime` safe crate is written against ORT 1.8 semantics and does not
-# survive the 1.28 binding regeneration. It is rebuilt in Plan 2 and re-added then.
-exclude = [
     "onnxruntime",
+    "onnxruntime-sys",
 ]
 
 # Settled once here so every member -- and every member Plan 2 adds -- inherits the

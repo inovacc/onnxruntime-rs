@@ -1,18 +1,32 @@
 [package]
 authors = ["Nicolas Bigaouette <nbigaouette@gmail.com>"]
-edition = "2018"
 name = "onnxruntime"
 version = "0.0.14"
 
 description = "Wrapper around Microsoft's ONNX Runtime"
 documentation = "https://docs.rs/onnxruntime"
 homepage = "https://github.com/nbigaouette/onnxruntime-rs"
-license = "MIT OR Apache-2.0"
 readme = "../README.md"
 repository = "https://github.com/nbigaouette/onnxruntime-rs"
 
 categories = ["science"]
 keywords = ["neuralnetworks", "onnx", "bindings"]
+
+# Inherited rather than restated, now that this crate is a workspace member
+# again. `publish = false` in particular was previously *absent* here (BL-005):
+# because an `exclude`d crate inherits nothing, the project-wide "never publish"
+# default was not expressed for the one crate a user would actually publish.
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The same two deny-level unsafe-discipline lints `onnxruntime-sys` carries. A
+# crate that exists to be read as a reference for unsafe FFI has to hold itself
+# to the rules it is demonstrating -- and this crate has far more `unsafe` than
+# the `-sys` one does, so it is the crate where the lints earn their keep.
+[lints]
+workspace = true
 
 [[test]]
 name = "integration_tests"
@@ -22,26 +36,41 @@ required-features = ["model-fetching"]
 onnxruntime-sys = { version = "0.0.14", path = "../onnxruntime-sys" }
 
 lazy_static = "1.4"
-ndarray = "0.15"
-thiserror = "1.0"
+# NOTE: `ndarray` is part of this crate's PUBLIC API -- it is re-exported
+# (`pub use ndarray;` in src/lib.rs), `Value::from_array` takes an
+# `ndarray::ArrayView`, `Value::try_view` returns one, and `NdArrayTensor` is
+# implemented for `ndarray::ArrayBase`. So 0.15 -> 0.17 is a BREAKING change for
+# downstream: a caller pinned to ndarray 0.15 cannot pass its arrays to this
+# crate any more, because they are different types from different crate
+# versions. This is not hidden behind a patch bump; see docs/BACKLOG.md BL-015.
+ndarray = "0.17"
+thiserror = "2"
 tracing = "0.1"
 
 # Enabled with 'model-fetching' feature
-ureq = { version = "2.1", optional = true }
+ureq = { version = "3", optional = true }
 
 [dev-dependencies]
-image = "0.23"
-test-env-log = { version = "0.2", default-features = false, features = ["trace"] }
-tracing-subscriber = "0.2"
+image = "0.25"
+# Renamed upstream: test-env-log 0.2.8 deprecated the `test` macro with
+# "test-env-log has been renamed to test-log; use it instead".
+test-log = { version = "0.2.21", default-features = false, features = ["trace"] }
+# 0.2 -> 0.3 clears RUSTSEC-2025-0055 (tracing-subscriber < 0.3.20 could let
+# ANSI escape sequences from log data reach a terminal).
+tracing-subscriber = "0.3.23"
 # UB3 (safe code could hand ONNX Runtime an arbitrary pointer) was demonstrated by
 # COMPILE-ACCEPTANCE: a program that should not have been expressible compiled
 # cleanly. No runtime test can prove that hole is closed -- only a compile-fail
 # test proves the API no longer *permits* the construction. See tests/ui.rs.
 trybuild = "1.0"
-ureq = "2.1"
+ureq = "3"
 
 [features]
-# Fetch model from ONNX Model Zoo (https://github.com/onnx/models)
+# Fetch model from ONNX Model Zoo (https://github.com/onnx/models).
+#
+# OFF by default and deliberately left that way: all three model-zoo URLs probed
+# for this crate return 404, so the feature cannot be exercised end to end. See
+# docs/BACKLOG.md BL-016.
 model-fetching = ["ureq"]
 generate-bindings = ["onnxruntime-sys/generate-bindings"]
 

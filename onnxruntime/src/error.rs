@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use onnxruntime_sys as sys;
 
-use crate::{api, char_p_to_string, ElementType};
+use crate::{ElementType, api, char_p_to_string};
 
 /// Type alias for the `Result`
 pub type Result<T> = std::result::Result<T, OrtError>;
@@ -229,7 +229,9 @@ pub enum OrtError {
 #[derive(Error, Debug)]
 pub enum NonMatchingDimensionsError {
     /// Number of inputs from model does not match number of inputs from inference call
-    #[error("Non-matching number of inputs: {inference_input_count:?} for input vs {model_input_count:?} for model (inputs: {inference_input:?}, model: {model_input:?})")]
+    #[error(
+        "Non-matching number of inputs: {inference_input_count:?} for input vs {model_input_count:?} for model (inputs: {inference_input:?}, model: {model_input:?})"
+    )]
     InputsCount {
         /// Number of input dimensions used by inference call
         inference_input_count: usize,
@@ -241,7 +243,9 @@ pub enum NonMatchingDimensionsError {
         model_input: Vec<Vec<Option<u32>>>,
     },
     /// Inputs length from model does not match the expected input from inference call
-    #[error("Different input lengths: Expected Input: {model_input:?} vs Received Input: {inference_input:?}")]
+    #[error(
+        "Different input lengths: Expected Input: {model_input:?} vs Received Input: {inference_input:?}"
+    )]
     InputsLength {
         /// Input dimensions used by inference call
         inference_input: Vec<Vec<usize>>,
@@ -383,7 +387,12 @@ impl Status {
         // owned `String` here -- before the `Drop` at the end of this function.
         let raw: *const i8 = unsafe { api.GetErrorMessage.unwrap()(self.0.as_ptr()) };
 
-        match char_p_to_string(raw) {
+        // SAFETY: `raw` is what `GetErrorMessage` just returned for a live
+        // status. The C API documents it as the status's NUL-terminated message
+        // buffer, so it is non-null and valid until `ReleaseStatus` -- and the
+        // release is `self`'s `Drop`, which runs after this statement. Nothing
+        // between here and there writes through it.
+        match unsafe { char_p_to_string(raw) } {
             Ok(msg) => OrtApiError::Status { code, msg },
             // `char_p_to_string` builds exactly one error shape. Matching it
             // rather than `unreachable!()`-ing keeps a panic out of the error

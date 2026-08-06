@@ -48,10 +48,9 @@ use tracing::error;
 use onnxruntime_sys as sys;
 
 use crate::{
-    api,
-    error::{status_to_result, OrtError, Result},
+    AllocatorType, ElementType, MemType, TensorElement, api,
+    error::{OrtError, Result, status_to_result},
     memory::MemoryInfo,
-    AllocatorType, ElementType, MemType, TensorElement,
 };
 
 /// An owned, non-null `OrtTensorTypeAndShapeInfo`.
@@ -600,7 +599,7 @@ impl Drop for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ndarray::{arr2, s, Array, ArrayView1};
+    use ndarray::{Array, ArrayView1, arr2, s};
 
     /// The gate for UB4.
     ///

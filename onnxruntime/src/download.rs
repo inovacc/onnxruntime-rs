@@ -78,20 +78,40 @@ impl AvailableOnnxModel {
                 "Downloading file, please wait....",
             );
 
+            // ureq 3 moved every timeout onto the config builder: the request
+            // builder's `.timeout(Duration)` from ureq 2 no longer exists, and
+            // `timeout_global` is the one that bounds the whole call the way
+            // the old single knob did.
             let resp = ureq::get(url)
-                .timeout(Duration::from_secs(180)) // 3 minutes
+                .config()
+                .timeout_global(Some(Duration::from_secs(180))) // 3 minutes
+                .build()
                 .call()
                 .map_err(Box::new)
                 .map_err(OrtDownloadError::UreqError)?;
 
-            assert!(resp.has("Content-Length"));
+            // ureq 3 hands back an `http::Response<Body>`, so headers come from
+            // the `http` crate's `HeaderMap` (case-insensitive lookup) rather
+            // than from ureq's own `has`/`header` pair.
+            //
+            // The failure shape is preserved deliberately: ureq 2's
+            // `assert!(resp.has("Content-Length"))` followed by `.unwrap()`
+            // also panicked on a missing or unparseable header. Turning that
+            // into an `Err` is the right change but it is an API change, so it
+            // is recorded (docs/BACKLOG.md BL-017) rather than smuggled into a
+            // dependency port.
             let len = resp
-                .header("Content-Length")
+                .headers()
+                .get(ureq::http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
                 .and_then(|s| s.parse::<usize>().ok())
-                .unwrap();
+                .expect("the model-zoo response must carry a parseable Content-Length");
             info!(len, "Downloading {} bytes...", len);
 
-            let mut reader = resp.into_reader();
+            // The body is a separate value in ureq 3; taking it by value gives
+            // a reader that owns the connection, which is what `io::copy` needs
+            // below.
+            let mut reader = resp.into_body().into_reader();
 
             let f = fs::File::create(&model_filepath).unwrap();
             let mut writer = io::BufWriter::new(f);

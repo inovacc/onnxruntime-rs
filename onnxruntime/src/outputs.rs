@@ -14,8 +14,8 @@
 use std::ops::Index;
 
 use crate::{
-    error::{OrtError, Result},
     Value,
+    error::{OrtError, Result},
 };
 
 /// The values one inference run produced.

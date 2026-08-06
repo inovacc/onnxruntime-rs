@@ -2,7 +2,7 @@
 //!
 //! See [https://github.com/onnx/models#body_analysis](https://github.com/onnx/models#body_analysis)
 
-use crate::download::{vision::Vision, AvailableOnnxModel, ModelUrl};
+use crate::download::{AvailableOnnxModel, ModelUrl, vision::Vision};
 
 /// Body, Face & Gesture Analysis
 ///
@@ -30,8 +30,12 @@ pub enum BodyFaceGestureAnalysis {
 impl ModelUrl for BodyFaceGestureAnalysis {
     fn fetch_url(&self) -> &'static str {
         match self {
-            BodyFaceGestureAnalysis::ArcFace => "https://github.com/onnx/models/raw/master/vision/body_analysis/arcface/model/arcfaceresnet100-8.onnx",
-            BodyFaceGestureAnalysis::EmotionFerPlus => "https://github.com/onnx/models/raw/master/vision/body_analysis/emotion_ferplus/model/emotion-ferplus-8.onnx",
+            BodyFaceGestureAnalysis::ArcFace => {
+                "https://github.com/onnx/models/raw/master/vision/body_analysis/arcface/model/arcfaceresnet100-8.onnx"
+            }
+            BodyFaceGestureAnalysis::EmotionFerPlus => {
+                "https://github.com/onnx/models/raw/master/vision/body_analysis/emotion_ferplus/model/emotion-ferplus-8.onnx"
+            }
         }
     }
 }

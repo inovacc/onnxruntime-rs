@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use onnxruntime::{
-    environment::Environment, ndarray::Array, GraphOptimizationLevel, LoggingLevel, Value,
+    GraphOptimizationLevel, LoggingLevel, Value, environment::Environment, ndarray::Array,
 };
 use tracing::Level;
 use tracing_subscriber::FmtSubscriber;
@@ -55,8 +55,12 @@ fn run() -> Result<(), Error> {
         .iter()
         .map(|d| d.unwrap())
         .product();
+    // `into_shape_with_order` rather than `into_shape`: ndarray 0.16 deprecated
+    // the latter because it silently accepted both memory orders. The source is
+    // a fresh contiguous `linspace`, so row-major (the default) is the order
+    // that was always meant here.
     let array = Array::linspace(0.0_f32, 1.0, n as usize)
-        .into_shape(input0_shape)
+        .into_shape_with_order(input0_shape)
         .unwrap();
     // The `Value` owns a copy of the data: `CreateTensorWithDataAsOrtValue` only
     // borrows what it is given, so the buffer has to belong to something whose

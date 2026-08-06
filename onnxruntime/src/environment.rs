@@ -2,7 +2,7 @@
 
 use std::{
     ffi::CString,
-    sync::{atomic::AtomicPtr, Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicPtr},
 };
 
 use lazy_static::lazy_static;
@@ -11,11 +11,10 @@ use tracing::{debug, error, warn};
 use onnxruntime_sys as sys;
 
 use crate::{
-    api,
-    error::{status_to_result, OrtError, Result},
+    LoggingLevel, api,
+    error::{OrtError, Result, status_to_result},
     onnxruntime::custom_logger,
     session::SessionBuilder,
-    LoggingLevel,
 };
 
 lazy_static! {
@@ -104,6 +103,17 @@ impl Environment {
 
             let create_env_with_custom_logger = api()?.CreateEnvWithCustomLogger.unwrap();
             let status = {
+                // SAFETY: `custom_logger` is declared through `extern_system_fn!`
+                // with exactly the signature `OrtLoggingFunction` names, and it
+                // is a `'static` item, so the pointer the runtime stores stays
+                // callable for as long as the environment lives -- which is the
+                // whole process, since the environment is a singleton released
+                // only in `Drop`. `logger_param` is null and the callback takes
+                // it as `_params` without dereferencing it. `cname` is a local
+                // `CString` that outlives this call, so `as_ptr()` is a valid
+                // NUL-terminated string for its duration, and the runtime copies
+                // the name rather than retaining the pointer. `env_ptr` is a
+                // local this frame owns, borrowed uniquely, and only written to.
                 unsafe {
                     create_env_with_custom_logger(
                         logging_function,
@@ -190,6 +200,17 @@ impl Drop for Environment {
                 // `drop` cannot return an error; reaching here means the
                 // environment was created, so the library already loaded.
                 match api() {
+                    // SAFETY: `env_ptr` is the process-wide `OrtEnv`, read out
+                    // of the singleton under `environment_guard` and checked
+                    // non-null by the branch this arm sits in. The
+                    // `Arc::strong_count(&G_ENV) == 2` test above means the only
+                    // remaining references are this `Environment` and the
+                    // `lazy_static` itself, so no other live `Environment` can
+                    // still be using it; holding the mutex across the test and
+                    // the release keeps another thread from creating one in
+                    // between. The singleton's pointer is replaced with null
+                    // immediately below, so a later `Drop` cannot release it a
+                    // second time.
                     Ok(api) => unsafe { api.ReleaseEnv.unwrap()(env_ptr) },
                     Err(e) => error!(
                         "Cannot reach the ONNX Runtime API to release the environment: {}",
@@ -253,7 +274,7 @@ impl EnvBuilder {
 mod tests {
     use super::*;
     use std::sync::{RwLock, RwLockWriteGuard};
-    use test_env_log::test;
+    use test_log::test;
 
     impl G_ENV {
         fn is_initialized(&self) -> bool {

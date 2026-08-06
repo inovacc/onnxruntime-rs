@@ -176,7 +176,24 @@ pub(crate) fn api() -> Result<&'static sys::OrtApi> {
     Ok(sys::runtime()?.api())
 }
 
-fn char_p_to_string(raw: *const i8) -> Result<String> {
+/// Copies a NUL-terminated C string into an owned Rust `String`.
+///
+/// # Safety
+///
+/// `raw` must be non-null and point at a NUL-terminated byte sequence that
+/// stays valid and unwritten for the duration of this call.
+///
+/// This used to be a *safe* `fn` taking a `*const i8` and dereferencing it, so
+/// its precondition was documented nowhere and enforced by nothing -- and every
+/// caller was passing a pointer that had just come out of the C API. Adding
+/// `unsafe` is what makes the three call sites state, individually, why the
+/// pointer they hold satisfies the contract; a `// SAFETY:` comment inside a
+/// safe function would have named an invariant the signature does not require.
+unsafe fn char_p_to_string(raw: *const i8) -> Result<String> {
+    // SAFETY: `raw` is non-null, NUL-terminated and valid for this call, which
+    // is exactly what this function's contract requires of its caller.
+    // `to_owned` copies before returning, so the `String` does not borrow the
+    // caller's buffer and the caller stays free to release it.
     let c_string = unsafe { std::ffi::CStr::from_ptr(raw as *mut i8).to_owned() };
 
     match c_string.into_string() {
@@ -191,7 +208,7 @@ mod onnxruntime {
     //! to Rust's tracing logging instead.
 
     use std::ffi::CStr;
-    use tracing::{debug, error, info, span, trace, warn, Level};
+    use tracing::{Level, debug, error, info, span, trace, warn};
 
     use onnxruntime_sys as sys;
 
@@ -254,16 +271,36 @@ mod onnxruntime {
                 ),
             };
 
+            // The four borrows below share one setting, stated once: this
+            // function is only ever reached as ONNX Runtime's
+            // `OrtLoggingFunction`, called by the runtime from inside a call
+            // this process made. Every buffer it passes belongs to the runtime
+            // and is valid for the duration of the callback -- and none of the
+            // borrows taken here outlives this frame, because the `span!` and
+            // `trace!`/`debug!`/... calls below consume them before it returns.
+            // Each `assert_ne!` turns "the runtime passed null where the C API
+            // promised a string" into a panic instead of a dereference.
+
             assert_ne!(category, std::ptr::null());
+            // SAFETY: `category` was checked non-null on the line above, and the
+            // C API declares it a NUL-terminated string owned by the runtime and
+            // valid for this callback. The borrow does not escape the frame.
             let category = unsafe { CStr::from_ptr(category) };
             assert_ne!(code_location, std::ptr::null());
+            // SAFETY: `code_location` was checked non-null on the line above and
+            // is a runtime-owned NUL-terminated string valid for this callback.
+            // It is reparsed into `&str` fields that also stay inside the frame.
             let code_location = unsafe { CStr::from_ptr(code_location) }
                 .to_str()
                 .unwrap_or("unknown");
             assert_ne!(message, std::ptr::null());
+            // SAFETY: `message` was checked non-null on the line above and is a
+            // runtime-owned NUL-terminated string valid for this callback.
             let message = unsafe { CStr::from_ptr(message) };
 
             assert_ne!(logid, std::ptr::null());
+            // SAFETY: `logid` was checked non-null on the line above and is a
+            // runtime-owned NUL-terminated string valid for this callback.
             let logid = unsafe { CStr::from_ptr(logid) };
 
             // Parse the code location
@@ -701,7 +738,10 @@ mod test {
     fn test_char_p_to_string() {
         let s = std::ffi::CString::new("foo").unwrap();
         let ptr = s.as_c_str().as_ptr();
-        assert_eq!("foo", char_p_to_string(ptr).unwrap());
+        // SAFETY: `ptr` borrows `s`, a `CString` that is alive for the whole
+        // statement, so it is non-null and NUL-terminated by construction and
+        // nothing writes through it here.
+        assert_eq!("foo", unsafe { char_p_to_string(ptr) }.unwrap());
     }
 }
 

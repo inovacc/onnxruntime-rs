@@ -2,7 +2,7 @@
 //!
 //! See [https://github.com/onnx/models#domain-based-image-classification-](https://github.com/onnx/models#domain-based-image-classification-)
 
-use crate::download::{vision::Vision, AvailableOnnxModel, ModelUrl};
+use crate::download::{AvailableOnnxModel, ModelUrl, vision::Vision};
 
 /// Image classification model
 #[derive(Debug, Clone)]
@@ -18,7 +18,9 @@ pub enum DomainBasedImageClassification {
 impl ModelUrl for DomainBasedImageClassification {
     fn fetch_url(&self) -> &'static str {
         match self {
-            DomainBasedImageClassification::Mnist => "https://github.com/onnx/models/raw/master/vision/classification/mnist/model/mnist-8.onnx",
+            DomainBasedImageClassification::Mnist => {
+                "https://github.com/onnx/models/raw/master/vision/classification/mnist/model/mnist-8.onnx"
+            }
         }
     }
 }

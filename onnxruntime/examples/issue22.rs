@@ -4,7 +4,7 @@
 //! https://drive.google.com/file/d/1FmL-Wpm06V-8wgRqvV3Skey_X98Ue4D_/view?usp=sharing
 
 use ndarray::Array2;
-use onnxruntime::{environment::Environment, GraphOptimizationLevel, Value};
+use onnxruntime::{GraphOptimizationLevel, Value, environment::Environment};
 use tracing::Level;
 use tracing_subscriber::FmtSubscriber;
 

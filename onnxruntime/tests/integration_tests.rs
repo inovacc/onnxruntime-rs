@@ -8,20 +8,20 @@ use std::{
 use onnxruntime::error::OrtDownloadError;
 // `softmax` is an extension trait on any `ndarray::ArrayBase`, so it applies
 // directly to the `ArrayView` a `Value` hands back.
-use onnxruntime::tensor::ndarray_tensor::NdArrayTensor;
 use onnxruntime::Value;
+use onnxruntime::tensor::ndarray_tensor::NdArrayTensor;
 
 mod download {
     use super::*;
 
-    use image::{imageops::FilterType, ImageBuffer, Luma, Pixel, Rgb};
+    use image::{ImageBuffer, Luma, Pixel, Rgb, imageops::FilterType};
     use ndarray::s;
-    use test_env_log::test;
+    use test_log::test;
 
     use onnxruntime::{
+        GraphOptimizationLevel, LoggingLevel,
         download::vision::{DomainBasedImageClassification, ImageClassification},
         environment::Environment,
-        GraphOptimizationLevel, LoggingLevel,
     };
 
     #[test]
@@ -311,20 +311,26 @@ fn get_imagenet_labels() -> Result<Vec<String>, OrtDownloadError> {
     if !labels_path.exists() {
         let url = "https://s3.amazonaws.com/onnx-model-zoo/synset.txt";
         println!("Downloading {:?} to {:?}...", url, labels_path);
+        // ureq 3: timeouts moved to the config builder, the response is an
+        // `http::Response<Body>`, and the body is taken by value to get a
+        // reader. See src/download.rs for the same translation.
         let resp = ureq::get(url)
-            .timeout(Duration::from_secs(180)) // 3 minutes
+            .config()
+            .timeout_global(Some(Duration::from_secs(180))) // 3 minutes
+            .build()
             .call()
             .map_err(Box::new)
             .map_err(OrtDownloadError::UreqError)?;
 
-        assert!(resp.has("Content-Length"));
         let len = resp
-            .header("Content-Length")
+            .headers()
+            .get(ureq::http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
             .and_then(|s| s.parse::<usize>().ok())
-            .unwrap();
+            .expect("the label response must carry a parseable Content-Length");
         println!("Downloading {} bytes...", len);
 
-        let mut reader = resp.into_reader();
+        let mut reader = resp.into_body().into_reader();
 
         let f = fs::File::create(&labels_path).unwrap();
         let mut writer = io::BufWriter::new(f);

@@ -1,7 +1,7 @@
 //! Module containing session types
 
 use std::{
-    ffi::{c_void, CString},
+    ffi::{CString, c_void},
     os::raw::c_char,
     path::Path,
     ptr::NonNull,
@@ -20,11 +20,10 @@ use tracing::{debug, error};
 use onnxruntime_sys as sys;
 
 use crate::{
-    api, char_p_to_string,
+    AllocatorType, ElementType, GraphOptimizationLevel, MemType, Value, api, char_p_to_string,
     environment::Environment,
-    error::{assert_not_null_pointer, status_to_result, OrtApiError, OrtError, Result},
+    error::{OrtApiError, OrtError, Result, assert_not_null_pointer, status_to_result},
     outputs::Outputs,
-    AllocatorType, ElementType, GraphOptimizationLevel, MemType, Value,
 };
 
 #[cfg(feature = "model-fetching")]
@@ -79,6 +78,14 @@ impl<'a> Drop for SessionBuilder<'a> {
             // were created, which means the library loaded, so `Err` is
             // unreachable in practice -- report it rather than panic.
             match api() {
+                // SAFETY: `self.session_options_ptr` is the `OrtSessionOptions`
+                // this builder owns -- `SessionBuilder::new` returned only after
+                // establishing it non-null, and the branch above re-checks that.
+                // The builder is consumed by value by `with_model_from_file` /
+                // `with_model_from_memory`, so exactly one `SessionBuilder` and
+                // therefore exactly one `Drop` exists per allocation, and
+                // `CreateSession` copies the options rather than retaining them,
+                // so releasing here does not affect a session already built.
                 Ok(api) => unsafe { api.ReleaseSessionOptions.unwrap()(self.session_options_ptr) },
                 Err(e) => error!(
                     "Cannot reach the ONNX Runtime API to release the session options: {}",
@@ -92,6 +99,9 @@ impl<'a> Drop for SessionBuilder<'a> {
 impl<'a> SessionBuilder<'a> {
     pub(crate) fn new(env: &'a Environment) -> Result<SessionBuilder<'a>> {
         let mut session_options_ptr: *mut sys::OrtSessionOptions = std::ptr::null_mut();
+        // SAFETY: the sole argument is `session_options_ptr`, a local this frame
+        // owns and borrows uniquely for the call; `CreateSessionOptions` only
+        // writes to it. No other pointer crosses into the runtime here.
         let status = unsafe { api()?.CreateSessionOptions.unwrap()(&mut session_options_ptr) };
 
         // SAFETY: `status` is the value `CreateSessionOptions` just returned, so it
@@ -114,6 +124,10 @@ impl<'a> SessionBuilder<'a> {
 
         // We use a u16 in the builder to cover the 16-bits positive values of a i32.
         let num_threads = num_threads as i32;
+        // SAFETY: `self.session_options_ptr` is the live `OrtSessionOptions`
+        // this builder owns; only `Drop` releases it, and `self` is owned by
+        // this call so no `Drop` can run concurrently. `num_threads` is passed
+        // by value.
         let status =
             unsafe { api()?.SetIntraOpNumThreads.unwrap()(self.session_options_ptr, num_threads) };
         // SAFETY: `status` is the value `SetIntraOpNumThreads` just returned, so it
@@ -130,6 +144,9 @@ impl<'a> SessionBuilder<'a> {
     ) -> Result<SessionBuilder<'a>> {
         // Sets graph optimization level
         let api = api()?;
+        // SAFETY: `self.session_options_ptr` is the live `OrtSessionOptions`
+        // this builder owns; only `Drop` releases it, and `self` is owned by
+        // this call. The level is a C enumerator passed by value.
         unsafe {
             api.SetSessionGraphOptimizationLevel.unwrap()(
                 self.session_options_ptr,
@@ -206,6 +223,13 @@ impl<'a> SessionBuilder<'a> {
         let env_ptr: *const sys::OrtEnv = self.env.env_ptr();
 
         let api = api()?;
+        // SAFETY: `env_ptr` is the process-wide `OrtEnv`, kept alive by the
+        // `&'a Environment` this builder holds -- so it cannot be released while
+        // this call runs, nor while the returned `Session<'a>` lives.
+        // `model_path` is a local `Vec` this frame owns, NUL-terminated by the
+        // `chain(once(0))` above, and alive for the whole call.
+        // `self.session_options_ptr` is the live options object this builder
+        // owns. `session_ptr` is a local, borrowed uniquely and only written to.
         let status = unsafe {
             api.CreateSession.unwrap()(
                 env_ptr,
@@ -221,6 +245,11 @@ impl<'a> SessionBuilder<'a> {
         assert_not_null_pointer(session_ptr, "Session")?;
 
         let mut allocator_ptr: *mut sys::OrtAllocator = std::ptr::null_mut();
+        // SAFETY: the sole argument is `allocator_ptr`, a local this frame owns
+        // and borrows uniquely; the call only writes to it. It yields the
+        // process-wide default allocator, which the C API documents as the same
+        // instance for every caller and as one that must not be freed -- which
+        // is why nothing in this crate ever releases it.
         let status = unsafe { api.GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
         // SAFETY: `status` is the value `GetAllocatorWithDefaultOptions` just
         // returned, so it is null or an `OrtStatus` this process owns and has not
@@ -261,6 +290,14 @@ impl<'a> SessionBuilder<'a> {
         let env_ptr: *const sys::OrtEnv = self.env.env_ptr();
 
         let api = api()?;
+        // SAFETY: `env_ptr` is the process-wide `OrtEnv`, kept alive by the
+        // `&'a Environment` this builder holds. `model_data`/`model_data_length`
+        // describe exactly the `model_bytes` slice the caller lent us, which is
+        // borrowed for this whole call; `CreateSessionFromArray` parses the
+        // graph out of it before returning and does not retain the pointer,
+        // which is what makes it sound for the borrow to end here.
+        // `self.session_options_ptr` is the live options object this builder
+        // owns, and `session_ptr` is a local borrowed uniquely and only written.
         let status = unsafe {
             let model_data = model_bytes.as_ptr() as *const std::ffi::c_void;
             let model_data_length = model_bytes.len();
@@ -279,6 +316,9 @@ impl<'a> SessionBuilder<'a> {
         assert_not_null_pointer(session_ptr, "Session")?;
 
         let mut allocator_ptr: *mut sys::OrtAllocator = std::ptr::null_mut();
+        // SAFETY: as in `with_model_from_file` -- the sole argument is a local
+        // this frame owns and borrows uniquely, and the returned allocator is
+        // the process-wide default one, which must never be freed.
         let status = unsafe { api.GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
         // SAFETY: `status` is the value `GetAllocatorWithDefaultOptions` just
         // returned, so it is null or an `OrtStatus` this process owns and has not
@@ -418,6 +458,13 @@ impl<'a> Drop for Session<'a> {
         } else {
             // `drop` cannot return an error; see `SessionBuilder::drop`.
             match api() {
+                // SAFETY: `self.session_ptr` is the `OrtSession` this `Session`
+                // owns -- established non-null at construction and re-checked by
+                // the branch above. `Session` is not `Clone`, so exactly one
+                // owner exists and `drop` runs once. Every `Value` produced by
+                // `run` owns its own `OrtValue` and does not borrow the session,
+                // so no output outlives this release. The field is nulled just
+                // below, so a second look would take the other branch.
                 Ok(api) => unsafe { api.ReleaseSession.unwrap()(self.session_ptr) },
                 Err(e) => error!(
                     "Cannot reach the ONNX Runtime API to release the session: {}",
@@ -710,12 +757,23 @@ impl Drop for OutputSlots {
     }
 }
 
+/// Reads a tensor's shape out of an `OrtTensorTypeAndShapeInfo`.
+///
+/// # Safety
+///
+/// `tensor_info_ptr` must be a live `OrtTensorTypeAndShapeInfo` that this
+/// process owns and has not released, and it must stay alive for the duration
+/// of this call. It is only read from.
 unsafe fn get_tensor_dimensions(
     tensor_info_ptr: *const sys::OrtTensorTypeAndShapeInfo,
 ) -> Result<Vec<i64>> {
     let api = api()?;
     let mut num_dims = 0;
-    let status = api.GetDimensionsCount.unwrap()(tensor_info_ptr, &mut num_dims);
+    // SAFETY: `tensor_info_ptr` is a live `OrtTensorTypeAndShapeInfo`, as this
+    // function's own contract requires of its caller, and `GetDimensionsCount`
+    // only reads it. `num_dims` is a local this frame owns, so the out-pointer
+    // is valid and uniquely borrowed for the call.
+    let status = unsafe { api.GetDimensionsCount.unwrap()(tensor_info_ptr, &mut num_dims) };
     // SAFETY: `status` is the value `GetDimensionsCount` just returned, so it is
     // null or an `OrtStatus` this process owns and has not released, and it is not
     // used again after ownership transfers here.
@@ -725,11 +783,16 @@ unsafe fn get_tensor_dimensions(
         .ok_or(OrtError::InvalidDimensions)?;
 
     let mut node_dims: Vec<i64> = vec![0; num_dims as usize];
-    let status = api.GetDimensions.unwrap()(
-        tensor_info_ptr,
-        node_dims.as_mut_ptr(), // FIXME: UB?
-        num_dims,
-    );
+    // SAFETY: `tensor_info_ptr` is live, per this function's contract.
+    // `GetDimensions` writes `dim_values_length` `i64`s into `dim_values`
+    // (onnxruntime_c_api.h, `GetDimensions(info, dim_values, dim_values_length)`),
+    // and the two arguments here describe one and the same allocation: the
+    // `vec![0; num_dims]` immediately above has exactly `num_dims` elements, and
+    // `num_dims` is the length passed. That is what the removed `FIXME: UB?` was
+    // asking about -- the write is in bounds because the count handed to C is
+    // the count that was allocated, not an independently derived number.
+    let status =
+        unsafe { api.GetDimensions.unwrap()(tensor_info_ptr, node_dims.as_mut_ptr(), num_dims) };
     // SAFETY: `status` is the value `GetDimensions` just returned, so it is null or
     // an `OrtStatus` this process owns and has not released, and it is not used
     // again after ownership transfers here.
@@ -788,7 +851,12 @@ mod dangerous {
         /// The copy is the point: the allocator's buffer is freed when this
         /// guard drops, so nothing may keep pointing at it.
         fn to_rust_string(&self) -> Result<String> {
-            char_p_to_string(self.ptr.as_ptr() as *const i8)
+            // SAFETY: `self.ptr` is the NUL-terminated name the ORT allocator
+            // produced, as `AllocatedName::from_raw`'s contract promised, and it
+            // is `NonNull`. This guard owns it, so it is unfreed for as long as
+            // `&self` is borrowed -- only `Drop` frees it, and that cannot run
+            // during this borrow.
+            unsafe { char_p_to_string(self.ptr.as_ptr() as *const i8) }
         }
     }
 
@@ -883,6 +951,12 @@ mod dangerous {
         session_ptr: *mut sys::OrtSession,
     ) -> Result<usize> {
         let mut num_nodes: usize = 0;
+        // SAFETY: `f` is a `SessionGet{Input,Output}Count` slot read out of the
+        // loaded runtime's vtable by the two callers, so its signature is the
+        // one this call site spells. `session_ptr` is the live `OrtSession`
+        // being constructed -- `with_model_from_*` established it non-null and
+        // nothing has released it, because the owning `Session` does not exist
+        // yet. `num_nodes` is a local borrowed uniquely and only written to.
         let status = unsafe { f(session_ptr, &mut num_nodes) };
         // SAFETY: `status` is the value `f` (a `SessionGet{Input,Output}Count`
         // vtable member) just returned, so it is null or an `OrtStatus` this process
@@ -926,6 +1000,14 @@ mod dangerous {
     ) -> Result<String> {
         let mut name_bytes: *mut c_char = std::ptr::null_mut();
 
+        // SAFETY: `f` is a `SessionGet{Input,Output}Name` slot from the loaded
+        // runtime's vtable. `session_ptr` is the live `OrtSession` being
+        // constructed and `allocator_ptr` is the process-wide default allocator,
+        // which the C API documents as never invalid. `i` is bounded by the
+        // count `extract_io_count` just read from this same session, so it is in
+        // range. `name_bytes` is a local borrowed uniquely and only written to;
+        // ownership of whatever is written into it moves into `AllocatedName`
+        // immediately below, before any fallible step.
         let status = unsafe { f(session_ptr, i, allocator_ptr, &mut name_bytes) };
         // SAFETY: `status` is the value `f` (a `SessionGet{Input,Output}Name` vtable
         // member) just returned, so it is null or an `OrtStatus` this process owns
@@ -993,6 +1075,12 @@ mod dangerous {
 
         let mut typeinfo_ptr: *mut sys::OrtTypeInfo = std::ptr::null_mut();
 
+        // SAFETY: `f` is a `SessionGet{Input,Output}TypeInfo` slot from the
+        // loaded runtime's vtable. `session_ptr` is the live `OrtSession` being
+        // constructed, `i` is bounded by the count read from that same session,
+        // and `typeinfo_ptr` is a local borrowed uniquely and only written to --
+        // with ownership of the result moving into the `TypeInfo` guard below,
+        // above every remaining `?`.
         let status = unsafe { f(session_ptr, i, &mut typeinfo_ptr) };
         // SAFETY: `status` is the value `f` (a `SessionGet{Input,Output}TypeInfo`
         // vtable member) just returned, so it is null or an `OrtStatus` this process
@@ -1011,6 +1099,11 @@ mod dangerous {
             .ok_or_else(|| OrtError::PointerShouldNotBeNull("TypeInfo".to_owned()))?;
 
         let mut tensor_info_ptr: *const sys::OrtTensorTypeAndShapeInfo = std::ptr::null_mut();
+        // SAFETY: `typeinfo` owns a live, unreleased `OrtTypeInfo` -- only its
+        // `Drop` releases it, and it is still in scope. `tensor_info_ptr` is a
+        // local borrowed uniquely and only written to. The view it receives is
+        // owned by the `OrtTypeInfo` rather than by this frame, which is why
+        // `typeinfo` is kept alive until after the shape has been read.
         let status = unsafe {
             api.CastTypeInfoToTensorInfo.unwrap()(typeinfo.as_ptr(), &mut tensor_info_ptr)
         };
@@ -1021,6 +1114,10 @@ mod dangerous {
         assert_not_null_pointer(tensor_info_ptr, "TensorInfo")?;
 
         let mut type_sys = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
+        // SAFETY: `tensor_info_ptr` is the non-null view that
+        // `CastTypeInfoToTensorInfo` just produced (checked immediately above),
+        // and it stays valid while `typeinfo` -- which owns it -- is alive, as
+        // it is here. `type_sys` is a local borrowed uniquely and only written.
         let status = unsafe { api.GetTensorElementType.unwrap()(tensor_info_ptr, &mut type_sys) };
         // SAFETY: `status` is the value `GetTensorElementType` just returned, so it
         // is null or an `OrtStatus` this process owns and has not released, and it
@@ -1039,6 +1136,11 @@ mod dangerous {
 
         // info!("{} : type={}", i, type_);
 
+        // SAFETY: `get_tensor_dimensions` requires a live
+        // `OrtTensorTypeAndShapeInfo`. `tensor_info_ptr` is the view
+        // `CastTypeInfoToTensorInfo` produced, checked non-null, and `typeinfo`
+        // -- which owns it -- is still alive here; it is dropped only on the
+        // next line.
         let node_dims = unsafe { get_tensor_dimensions(tensor_info_ptr)? };
 
         // for j in 0..num_dims {

@@ -8,11 +8,10 @@ use tracing::{debug, error};
 use onnxruntime_sys as sys;
 
 use crate::{
-    api,
+    ElementType, OrtError, Result, TypeToTensorElementDataType, api,
     error::{assert_not_null_pointer, status_to_result},
     memory::MemoryInfo,
     tensor::ndarray_tensor::NdArrayTensor,
-    ElementType, OrtError, Result, TypeToTensorElementDataType,
 };
 
 /// Owned tensor, backed by an [`ndarray::Array`](https://docs.rs/ndarray/latest/ndarray/type.Array.html)
@@ -82,6 +81,19 @@ where
                     array.as_mut_ptr() as *mut std::ffi::c_void;
                 assert_not_null_pointer(tensor_values_ptr, "TensorValues")?;
 
+                // SAFETY: `memory_info.ptr` is a live `OrtMemoryInfo` -- the
+                // `&'m MemoryInfo` borrow outlives `'t`, which is the returned
+                // tensor's lifetime, so it cannot be released while the tensor
+                // exists. `tensor_values_ptr` and the byte length describe
+                // `array`'s own allocation exactly (`array.len()` elements of
+                // `T`), and `array` is *moved into* the returned `OrtTensor`, so
+                // the buffer the runtime borrows stays put and outlives the
+                // `OrtValue`. `shape_ptr`/`shape_len` describe the local `shape`
+                // vector, alive for the whole call, and its length is the rank
+                // `array` reported. The element-type tag is `T`'s own, and this
+                // arm has already narrowed `T` to the ten primitives whose Rust
+                // layout is the runtime's layout. `tensor_ptr_ptr` points at a
+                // local this frame owns.
                 let status = unsafe {
                     api.CreateTensorWithDataAsOrtValue.unwrap()(
                         memory_info.ptr,
@@ -101,6 +113,10 @@ where
                 assert_not_null_pointer(tensor_ptr, "Tensor")?;
 
                 let mut is_tensor = 0;
+                // SAFETY: `tensor_ptr` is the `OrtValue` the call above created,
+                // checked non-null immediately above and not yet released --
+                // nothing between here and there can release it. `is_tensor` is
+                // a local borrowed uniquely and only written to.
                 let status = unsafe { api.IsTensor.unwrap()(tensor_ptr, &mut is_tensor) };
                 // SAFETY: `status` is the value `IsTensor` just returned, so it is
                 // null or an `OrtStatus` this process owns and has not released, and
@@ -109,6 +125,14 @@ where
             }
             ElementType::String => {
                 // create tensor without data -- data is filled in later
+                // SAFETY: `allocator_ptr` is the process-wide default allocator
+                // the caller obtained from `GetAllocatorWithDefaultOptions`,
+                // which the C API documents as always valid and never freed.
+                // `shape_ptr`/`shape_len` describe the local `shape` vector,
+                // alive for the whole call, whose length is `array`'s rank.
+                // Unlike the primitive arm this asks the runtime to *own* the
+                // storage, so no Rust buffer is lent out here. `tensor_ptr_ptr`
+                // points at a local this frame owns.
                 let status = unsafe {
                     api.CreateTensorAsOrtValue.unwrap()(
                         allocator_ptr,
@@ -141,6 +165,14 @@ where
                     .map(|cstring| cstring.as_ptr())
                     .collect::<Vec<_>>();
 
+                // SAFETY: `tensor_ptr` is the string `OrtValue`
+                // `CreateTensorAsOrtValue` just produced and nothing has
+                // released. `string_pointers` is a local slice of pointers, each
+                // borrowed from a `CString` in `null_terminated_copies` -- which
+                // is still in scope, so every pointer is non-null,
+                // NUL-terminated and valid for this call. `FillStringTensor`
+                // copies the strings into the tensor's own storage, which is
+                // what lets both locals be dropped at the end of this arm.
                 let status = unsafe {
                     api.FillStringTensor.unwrap()(
                         tensor_ptr,
@@ -197,6 +229,13 @@ where
             // `drop` cannot return an error; reaching here means the value was
             // created, so the library already loaded.
             match api() {
+                // SAFETY: `self.c_ptr` is the `OrtValue` this `OrtTensor` owns
+                // -- `from_array` returned only after establishing it non-null,
+                // and the branch above re-checks that. `OrtTensor` is not
+                // `Clone`, so exactly one owner exists and `drop` runs once. The
+                // borrowed data buffer (`self.array`) is dropped *after* this,
+                // in declaration order, so the runtime never holds a pointer
+                // into freed memory. The field is nulled just below.
                 Ok(api) => unsafe { api.ReleaseValue.unwrap()(self.c_ptr) },
                 Err(e) => error!(
                     "Cannot reach the ONNX Runtime API to release the tensor: {}",
@@ -230,7 +269,7 @@ mod tests {
     use crate::{AllocatorType, MemType};
     use ndarray::{arr0, arr1, arr2, arr3};
     use std::ptr;
-    use test_env_log::test;
+    use test_log::test;
 
     #[test]
     fn orttensor_from_array_0d_i32() {
@@ -296,6 +335,11 @@ mod tests {
     fn ort_default_allocator() -> *mut sys::OrtAllocator {
         let mut allocator_ptr: *mut sys::OrtAllocator = std::ptr::null_mut();
         // this default non-arena allocator doesn't need to be deallocated
+        // SAFETY: the sole argument is `allocator_ptr`, a local this frame owns
+        // and borrows uniquely; the call only writes to it. The allocator it
+        // yields is the process-wide default one, which the C API documents as
+        // the same instance for every caller and as one that must not be freed
+        // -- which is why this helper hands out a bare pointer and no guard.
         let status =
             unsafe { api().unwrap().GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
         // SAFETY: `status` is the value `GetAllocatorWithDefaultOptions` just
