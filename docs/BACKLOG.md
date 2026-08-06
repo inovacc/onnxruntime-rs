@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:010 (RFC 3339) 2026-08-06T20:45:03Z -->
+<!-- rev:011 (RFC 3339) 2026-08-06T20:59:45Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -167,7 +167,7 @@ resolution instead of on a live-looking item.
 
 ### BL-013 — `OrtError::NonMatchingDimensions` and `NonMatchingDimensionsError` are now unconstructible
 
-**Status:** OPEN — public surface with no producer
+**Status:** RESOLVED in `2283dff` (*refactor(onnxruntime)!: drop the unconstructible NonMatchingDimensions errors*) — deleted
 **Area:** `onnxruntime/src/error.rs`
 **Found:** Plan 2 Task 6 (`Session::run` and the RAII sweep)
 
@@ -190,6 +190,34 @@ and is not broken by their continued presence.
 **Fix:** delete `OrtError::NonMatchingDimensions` and the
 `NonMatchingDimensionsError` enum, or give them a producer. Cheapest done
 alongside the Task 7 dependency/lint pass, which already touches this manifest.
+
+### Resolution — deleted
+
+**The decision was "delete", not "give them a producer."** Nothing is about to
+produce them, and that was checked rather than assumed: `git grep` finds no
+reference to either type outside `third_party/` (the vendored ORT-1.8-era tree,
+where the old positional check still lives) and this file. The nearest live
+backlog item that touches input validation, **BL-018** (overridable
+initializers), needs errors that name an initializer — not the positional
+input-count and input-length shapes these two carry, which are precisely what
+Task 6 replaced *because* they cannot say which input is wrong.
+
+Both `OrtError::NonMatchingDimensions` and the whole `NonMatchingDimensionsError`
+enum are gone. A comment stands where the variant sat, so a reader arriving from
+an ORT-1.8-era example lands on the reason instead of on a missing name.
+
+**Blast radius.** A public variant and a public enum left the API, so the fix
+commit is marked `!`. The break is small by construction: both types were
+`#[non_exhaustive]`, so any caller matching on them already carries a wildcard
+arm, and the crate is `publish = false`, so no published version ever exposed
+them. No behaviour changed — nothing could construct them, so no code path could
+observe the difference. `cargo check --workspace --all-targets` is clean, which
+is the whole of the compile-time evidence available for a variant with no
+producer.
+
+**A sibling closed at the same time.** `OrtError::PointerShouldBeNull` became
+unconstructible under the BUG-003 fix (`be5c681`) — same defect class, same
+reasoning — and was deleted in that commit rather than added to this backlog.
 
 ---
 
