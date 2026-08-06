@@ -1,6 +1,6 @@
 # onnxruntime-rs
 
-<!-- rev:010 (RFC 3339) 2026-08-06T22:21:12Z -->
+<!-- rev:011 (RFC 3339) 2026-08-06T22:52:40Z -->
 
 Rust bindings to [Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime)
 C API, targeting **ONNX Runtime 1.28.0**.
@@ -33,6 +33,54 @@ Linux and macOS are **deferred by decision** — this project finishes Windows
 first — not blocked. Nothing in the design is Windows-specific except the
 resolved-path lookup (`GetModuleFileNameW`); the POSIX equivalent (`dladdr`)
 belongs with that platform work.
+
+## What the high-level API covers
+
+Enough to feed a session, including the parts a naïve wrapper leaves out. Each
+bound below is stated because it is true, not as a disclaimer.
+
+**Feeding a model.** `Session::run` accepts a name from *either* feedable list —
+the model's declared inputs, and the initializers it declares as
+override-at-run-time. `Session::overridable_initializers` lists the second kind
+(the `SessionGetOverridableInitializer*` triple, which this crate never called
+before). A model that exports a tunable can now have it tuned; before this, a
+genuinely optional model input could not be fed at all. Every *required* input is
+still demanded.
+
+**String tensors.** `Value::from_strings(&[S], shape)` builds one and
+`Value::try_strings()` reads one back as owned `Vec<String>`. `try_view::<T>()`
+still refuses `ElementType::String` for every `T` — a string tensor's storage is
+an array of C++ `std::string`, which has no sound Rust view — so the read copies,
+which is what the C API itself offers. This replaced `OrtTensor`, which existed
+only because it was the one path that could build a string tensor; it and the
+`tensor::ort_tensor` module are **gone**.
+**Coverage is unit-level only: no string tensor has ever been run through a
+model in this repository.**
+
+**`IoBinding`,** over all twelve `OrtIoBinding` members — bind once, rewrite the
+buffers in place per step, and alias one tensor as both an input and an output of
+the same run. The last two members are `IoBinding::synchronize_inputs` /
+`synchronize_outputs`, wrapping `SynchronizeBoundInputs` /
+`SynchronizeBoundOutputs`. **Both are no-ops on the CPU execution provider,
+which is the only EP this crate supports.** Their tests show the vtable slot is
+reached and a failure is routed into `OrtError::SynchronizeBoundInputs` /
+`SynchronizeBoundOutputs` rather than dropped; they show **nothing** about
+synchronisation, and off-CPU behaviour is **unverified by this crate**. `Ok(())`
+here is not evidence that any device was synchronised.
+
+### Breaking since `v0.1.0`
+
+`Session::run` reports **`OrtError::UnknownFeedName`**, not `UnknownInputName`,
+for a fed name the model does not declare. The new variant carries **both**
+feedable lists — `inputs` *and* `overridable_initializers` — because both are
+legitimate targets of a feed and naming only one sends a caller looking in the
+wrong place. `UnknownInputName` is **not** removed: `IoBinding::bind_input` still
+raises it, where the declared input list genuinely is the whole set of acceptable
+names. **A caller matching on `UnknownInputName` around `run` must add an arm.**
+
+The full list, including the `OrtTensor` removal and the `OrtError` variants that
+came and went with it, is in the [Changelog](CHANGELOG.md). No version has been
+bumped and no tag created; both crates still read `0.1.0`.
 
 ## How the runtime is obtained
 
@@ -146,6 +194,12 @@ never among the long ones that fail; the affected files live under
 directories this crate never opens. See [`docs/ISSUES.md`](docs/ISSUES.md)
 (ISS-004).
 
+A *separate* long-path defect used to break the sixth gate below on a deep
+clone: the `#[ignore]`d probes built submodule fixture paths they never
+canonicalized, so ONNX Runtime reported "File doesn't exist" for files that
+were present and intact. That is fixed — see [`docs/BUGS.md`](docs/BUGS.md)
+BUG-005 — and it is not ISS-004, which remains open.
+
 ### 2. Fetch a runtime
 
 ```powershell
@@ -201,10 +255,11 @@ failure says which file.
   the results to *differ*: default `add_output = 11.0`, overridden `= 110.0`,
   with an untouched control output at `7.0` both times.
 - `tests/io_binding.rs` — `IoBinding` over all twelve `OrtIoBinding` members,
-  including the two synchronisation barriers. **Those two are no-ops on the CPU
-  execution provider, the only one this crate can reach**, so their test shows the
-  call is wired and the status routed, and shows nothing at all about
-  synchronisation (`docs/ROADMAP.md` §3).
+  including the two synchronisation barriers `synchronize_inputs` /
+  `synchronize_outputs`. **Those two are no-ops on the CPU execution provider,
+  the only one this crate can reach**, so their test shows the call is wired and
+  the status routed, and shows nothing at all about synchronisation
+  (`docs/ROADMAP.md` §3).
 - `tests/ui.rs` — **compile-fail** fixtures. Some of the defects fixed here were
   defects of what the API *permitted*; no runtime assertion can prove a
   construction is no longer expressible, only a failed compile can.
@@ -285,9 +340,13 @@ passing says nothing about them:
 - `tests/io_binding.rs::an_in_place_kv_cache_through_one_binding` is the **sole**
   evidence that `docs/ISSUES.md` **ISS-006**'s aliasing half is closed — one
   buffer serving as both `past_k` and `present_k`, written in place.
-- all four contract probes in `tests/contract_probes.rs` — the measured answers
-  that six Plan 3 tasks were designed *around*, including the one
-  (`Q2`) that `Session::run_into`'s whole ownership design rests on.
+- `tests/contract_probes.rs` — **eight** `#[ignore]`d test functions: seven
+  probes spanning the four contract questions (`Q1`/`Q1b`, `Q2`/`Q2d`,
+  `Q3`/`Q3c`, `Q4`), plus `counting_allocator_sees_a_release`, the instrument
+  control that shows the free-counter those answers rest on can report a release
+  at all. These are the measured answers six Plan 3 tasks were designed *around*,
+  including the one (`Q2`) that `Session::run_into`'s whole ownership design
+  rests on.
 
 They are `#[ignore]`d because they read fixtures from the
 `third_party/onnxruntime` submodule, and the default `cargo test` must never
