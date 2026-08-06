@@ -1,6 +1,6 @@
 # Test fixtures
 
-<!-- rev:004 (RFC 3339) 2026-08-06T17:35:59Z -->
+<!-- rev:005 (RFC 3339) 2026-08-06T21:32:00Z -->
 
 Everything here is **vendored, not referenced**. The default build of this
 workspace does not need the `third_party/onnxruntime` submodule (Plan 1 made it
@@ -26,6 +26,7 @@ Upstream: <https://github.com/microsoft/onnxruntime>, pinned by the submodule at
 | `phi35_vision_layernorm_fp16.onnx` | `onnxruntime/test/python/transformers/test_data/models/phi-3.5-v-instruct-vision-layernorm.onnx` | 459 | `E764C0AF77047582` |
 | `gpt2_past.onnx` | `onnxruntime/test/python/transformers/test_data/models/gpt2_past.onnx` | 182,687 | `17F8FE9D6E153B76` |
 | `gpt2_past_mask_one_layer.onnx` | `onnxruntime/test/testdata/transform/fusion/gpt2_past_mask_one_layer.onnx` | 10,363 | `6E714B774B978C77` |
+| `optional_inputs_ir4.onnx` | `onnxruntime/test/testdata/optional_inputs_ir4.onnx` | 433 | `75A92ABDF18C53A8` |
 
 `mnist_5.jpg`, `mushroom.png` and `upsample.onnx` predate this work and belong
 to `tests/integration_tests.rs`; they are not covered by the table above.
@@ -110,6 +111,49 @@ path from `SessionGet{Input,Output}TypeInfo`, so proving it needed a real model.
 Chosen from upstream's 874 test models by scanning for a `TensorShapeProto` with
 zero `dim` entries; it is the smallest such model that is also a plain
 single-op inference graph.
+
+### `optional_inputs_ir4.onnx` — the overridable-initializer fixture
+
+The fixture for `tests/overridable_initializers.rs`, and the reason it is here
+rather than any of the other 55 candidates is that upstream wrote it for this
+exact question: its graph is named `ModelWithOptionalInputs`.
+
+| | Name | Element type | Declared shape | Family |
+|---|---|---|---|---|
+| input 0 | `required_input` | `FLOAT` | `[1]` | declared input |
+| input 1 | `other_required_input` | `FLOAT` | `[1]` | declared input |
+| — | `optional_input` | `FLOAT` | `[1]` | **overridable initializer**, default `1.0` |
+| output 0 | `add_output` | `FLOAT` | `[1]` | `required_input + optional_input` |
+| output 1 | `identity_output` | `FLOAT` | `[1]` | `Identity(other_required_input)` |
+
+IR version 4, opset 11, two nodes (`Add`, `Identity`), no external data.
+
+`optional_input` is an overridable initializer because it appears in **both**
+`GraphProto.input` and `GraphProto.initializer` — that is the whole of the
+ONNX-level condition, and it is what makes ONNX Runtime report it through
+`SessionGetOverridableInitializerCount` and leave it out of
+`SessionGetInputCount` (`onnxruntime_c_api.h:1709`, `:1772`). Because the crate
+never called that family, a name like this one could not be fed by any route:
+`docs/BACKLOG.md` **BL-018**.
+
+The `Add` node is what makes an override *observable*, which is what the test
+turns on: feeding `optional_input` must change `add_output` and must not change
+`identity_output`. A fixture built only from `Identity` nodes — upstream's
+`overridable_initializer.onnx`, the obvious-looking alternative — would have let
+a broken override pass, because the output is the fed value itself and "the
+override worked" and "the value was echoed" are the same observation there.
+
+**The default value `1.0` is not asserted from this table.** The test pins it
+behaviourally: `required_input = 10.0` with no override must give `11.0`. So the
+test cannot drift away from the fixture, and this row cannot drift away from the
+test.
+
+Chosen by scanning all 874 `.onnx` files in the submodule for a name present in
+both the graph's `input` and `initializer` lists
+(`.scripts/05-I_scan_overridable_initializers.py`, which walks the protobuf wire
+format directly because the `onnx` Python package is not installed here). **56
+models qualify**; this is the smallest one that has *both* required inputs and an
+overridable initializer whose value reaches an arithmetic node.
 
 ### `phi35_vision_layernorm_fp16.onnx` — the FLOAT16 graph
 

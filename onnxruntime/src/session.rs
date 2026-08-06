@@ -273,12 +273,16 @@ impl<'a> SessionBuilder<'a> {
         // Extract input and output properties
         let num_input_nodes = dangerous::extract_inputs_count(session_ptr)?;
         let num_output_nodes = dangerous::extract_outputs_count(session_ptr)?;
+        let num_initializers = dangerous::extract_overridable_initializers_count(session_ptr)?;
         let inputs = (0..num_input_nodes)
             .map(|i| dangerous::extract_input(session_ptr, allocator_ptr, i))
             .collect::<Result<Vec<Input>>>()?;
         let outputs = (0..num_output_nodes)
             .map(|i| dangerous::extract_output(session_ptr, allocator_ptr, i))
             .collect::<Result<Vec<Output>>>()?;
+        let overridable_initializers = (0..num_initializers)
+            .map(|i| dangerous::extract_overridable_initializer(session_ptr, allocator_ptr, i))
+            .collect::<Result<Vec<OverridableInitializer>>>()?;
 
         Ok(Session {
             env: self.env,
@@ -286,6 +290,7 @@ impl<'a> SessionBuilder<'a> {
             allocator_ptr,
             inputs,
             outputs,
+            overridable_initializers,
         })
     }
 
@@ -342,12 +347,16 @@ impl<'a> SessionBuilder<'a> {
         // Extract input and output properties
         let num_input_nodes = dangerous::extract_inputs_count(session_ptr)?;
         let num_output_nodes = dangerous::extract_outputs_count(session_ptr)?;
+        let num_initializers = dangerous::extract_overridable_initializers_count(session_ptr)?;
         let inputs = (0..num_input_nodes)
             .map(|i| dangerous::extract_input(session_ptr, allocator_ptr, i))
             .collect::<Result<Vec<Input>>>()?;
         let outputs = (0..num_output_nodes)
             .map(|i| dangerous::extract_output(session_ptr, allocator_ptr, i))
             .collect::<Result<Vec<Output>>>()?;
+        let overridable_initializers = (0..num_initializers)
+            .map(|i| dangerous::extract_overridable_initializer(session_ptr, allocator_ptr, i))
+            .collect::<Result<Vec<OverridableInitializer>>>()?;
 
         Ok(Session {
             env: self.env,
@@ -355,6 +364,7 @@ impl<'a> SessionBuilder<'a> {
             allocator_ptr,
             inputs,
             outputs,
+            overridable_initializers,
         })
     }
 }
@@ -380,9 +390,34 @@ pub struct Session<'a> {
     // created from it, and the tensor now outlives the call), so the session's
     // copy became an `OrtMemoryInfo` created and released for nothing.
     /// Information about the ONNX's inputs as stored in loaded file
+    ///
+    /// The **required** inputs only. A tensor the exporter gave a default value
+    /// to is not here; it is in
+    /// [`overridable_initializers`](Self::overridable_initializers).
     pub inputs: Vec<Input>,
     /// Information about the ONNX's outputs as stored in loaded file
     pub outputs: Vec<Output>,
+    /// The initializers this model lets a caller override at run time -- its
+    /// genuinely **optional** inputs.
+    ///
+    /// ONNX Runtime splits a graph's feedable tensors in two and this is the half
+    /// [`inputs`](Self::inputs) does not contain. A name that appears both in the
+    /// graph's `input` list and in its `initializer` list already has a value, so
+    /// `SessionGetInputCount` leaves it out entirely and reports it through
+    /// `SessionGetOverridableInitializerCount` /
+    /// `SessionGetOverridableInitializerName` /
+    /// `SessionGetOverridableInitializerTypeInfo` instead
+    /// (`onnxruntime_c_api.h:1709`, `:1739`, `:1772`).
+    ///
+    /// That split is why [`run`](Self::run) can demand a value for every entry in
+    /// `inputs` and still be correct: the optional ones were never in that list.
+    /// Feeding one is optional in both directions -- omit it and the model uses
+    /// the value baked into the file, supply it and the supplied value wins for
+    /// that run only.
+    ///
+    /// **Empty for most models**, which is not a failure: an exporter has to opt
+    /// into the shape by listing an initializer among the graph inputs.
+    pub overridable_initializers: Vec<OverridableInitializer>,
 }
 
 // SAFETY: this is an assertion that a `Session` may be *moved* to another
@@ -442,6 +477,39 @@ pub struct Output {
     ///
     /// C API uses a i64 for the dimensions. We use an unsigned of the same range of the positive values.
     pub dimensions: Vec<Option<u32>>,
+}
+
+/// Information about an initializer the model lets a caller override at run
+/// time -- one of the graph's genuinely optional inputs.
+///
+/// Deliberately a **separate type** from [`Input`] rather than a flag on it, and
+/// a separate field on [`Session`] rather than an addition to
+/// [`Session::inputs`]: the two are not interchangeable. Every declared input
+/// must be fed on every run; an overridable initializer must not be fed at all
+/// unless the caller wants to change it. Merging the lists would have made
+/// `run`'s "every declared input needs a value" rule either wrong or unstatable.
+#[derive(Debug)]
+pub struct OverridableInitializer {
+    /// Name of the initializer, and the name to feed it under.
+    pub name: String,
+    /// Type of the initializer's elements.
+    pub initializer_type: ElementType,
+    /// Shape of the initializer.
+    ///
+    /// Same representation as [`Input::dimensions`]: `None` is a symbolic
+    /// ("dynamic") dimension, which the model did not fix.
+    pub dimensions: Vec<Option<u32>>,
+}
+
+impl OverridableInitializer {
+    /// Return an iterator over the shape elements of the initializer.
+    ///
+    /// The counterpart of [`Input::dimensions`](Input::dimensions) and
+    /// [`Output::dimensions`](Output::dimensions), converting the stored `u32` to
+    /// `usize` for the same reason.
+    pub fn dimensions(&self) -> impl Iterator<Item = Option<usize>> + '_ {
+        self.dimensions.iter().map(|d| d.map(|d2| d2 as usize))
+    }
 }
 
 impl Input {
@@ -540,22 +608,59 @@ impl<'a> Session<'a> {
     ///
     /// # Names
     ///
-    /// Input names are matched against the ones the model declares, so a typo is
-    /// [`OrtError::UnknownInputName`] with the real names attached rather than a
-    /// runtime complaint about a missing feed. Output names are **not** taken
+    /// Supplied names are matched against the ones the model declares, so a typo
+    /// is [`OrtError::UnknownFeedName`] with the real names attached rather than
+    /// a runtime complaint about a missing feed. Output names are **not** taken
     /// from the caller at all: they come from the session, which is the only
     /// authority on what the graph produces.
     ///
+    /// # Overriding an initializer
+    ///
+    /// A name may come from either of the two families the model exposes:
+    /// [`inputs`](Self::inputs), every one of which must be fed, and
+    /// [`overridable_initializers`](Self::overridable_initializers), none of
+    /// which has to be. Feeding one of the latter replaces the value the exporter
+    /// baked into the file, for this run only; omitting it uses that value. Both
+    /// go into the same `input_names` array in the C call -- ONNX Runtime accepts
+    /// them together, and it is the model that decides which is which.
+    ///
+    /// ```no_run
+    /// # use std::error::Error;
+    /// # use onnxruntime::{environment::Environment, Value};
+    /// # fn main() -> Result<(), Box<dyn Error>> {
+    /// # let environment = Environment::builder().with_name("example").build()?;
+    /// # let session = environment.new_session_builder()?.with_model_from_file("model.onnx")?;
+    /// let required = Value::from_vec(vec![1.0_f32], [1])?;
+    ///
+    /// // The model's own default for every overridable initializer:
+    /// let plain = session.run([("required_input", &required)])?;
+    ///
+    /// // ...and the same run with one of them overridden:
+    /// let tuned = Value::from_vec(vec![100.0_f32], [1])?;
+    /// let overridden = session.run([
+    ///     ("required_input", &required),
+    ///     ("optional_input", &tuned),
+    /// ])?;
+    /// # let _ = (plain, overridden);
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
     /// # Errors
     ///
-    /// * [`OrtError::UnknownInputName`] -- a supplied name is not an input of
-    ///   this model.
+    /// * [`OrtError::UnknownFeedName`] -- a supplied name is neither an input nor
+    ///   an overridable initializer of this model.
     /// * [`OrtError::DuplicateInput`] -- one input was supplied twice.
+    /// * [`OrtError::DuplicateInitializerOverride`] -- one overridable
+    ///   initializer was supplied twice.
     /// * [`OrtError::MissingInput`] -- a declared input was not supplied. The C
     ///   API requires one value per declared input
-    ///   (`onnxruntime_c_api.h:1676`).
+    ///   (`onnxruntime_c_api.h:1676`). An overridable initializer left unfed is
+    ///   **not** this error: it is the ordinary case.
     /// * [`OrtError::InputShapeMismatch`] -- a value's shape disagrees with a
-    ///   concrete (non-symbolic) dimension the model declares.
+    ///   concrete (non-symbolic) dimension the model declares for that input.
+    /// * [`OrtError::InitializerShapeMismatch`] -- the same, for an overridable
+    ///   initializer.
     /// * [`OrtError::Run`] -- the runtime rejected or failed the inference.
     ///
     /// # See also
@@ -1068,42 +1173,91 @@ impl<'a> Session<'a> {
     /// A `None` dimension is symbolic ("dynamic") and matches any extent; only
     /// the model can decide whether a particular extent works, and it does,
     /// inside `Run`.
+    ///
+    /// # Two families of feedable name, and only one of them is required
+    ///
+    /// A supplied name is looked up in the declared inputs first and in
+    /// [`overridable_initializers`](Session::overridable_initializers) second.
+    /// Both are legal in `Run`'s `input_names` array -- the restriction to the
+    /// first family was this crate's alone (`docs/BACKLOG.md` BL-018) -- but they
+    /// are not symmetrical, and this function is where the asymmetry lives:
+    ///
+    /// * every declared **input** must be fed, and the sweep at the end of this
+    ///   function is what enforces it;
+    /// * an **overridable initializer** may be fed or not. The model already
+    ///   holds a value for it, so there is no equivalent sweep and its absence is
+    ///   deliberate rather than an oversight.
+    ///
+    /// Everything else is applied identically to both: a name may be supplied at
+    /// most once, and a supplied shape must agree with every concrete dimension
+    /// the model declares. The errors differ only in *naming which list* the name
+    /// came from, which is the whole reason
+    /// [`OrtError::InitializerShapeMismatch`] exists next to
+    /// [`OrtError::InputShapeMismatch`].
     fn validate_inputs(&self, supplied: &[(&str, &Value)]) -> Result<()> {
         let mut fed = vec![false; self.inputs.len()];
+        let mut overridden = vec![false; self.overridable_initializers.len()];
 
         for (name, value) in supplied {
+            // A declared input. Checked first because it is the required family:
+            // a name in both lists cannot happen (ONNX Runtime partitions them),
+            // but if a future runtime allowed it, treating it as the input -- the
+            // one `Run` demands a value for -- is the safe reading.
+            if let Some(index) = self.inputs.iter().position(|input| input.name == *name) {
+                if fed[index] {
+                    return Err(OrtError::DuplicateInput {
+                        name: (*name).to_owned(),
+                    });
+                }
+                fed[index] = true;
+
+                let declared = &self.inputs[index].dimensions;
+                let actual = value.shape()?;
+                if !shape_matches_declaration(&actual, declared) {
+                    error!(
+                        "Input {:?}: shape {:?} does not match the model's {:?}",
+                        name, actual, declared
+                    );
+                    return Err(OrtError::InputShapeMismatch {
+                        name: (*name).to_owned(),
+                        actual,
+                        expected: declared.clone(),
+                    });
+                }
+                continue;
+            }
+
+            // An overridable initializer -- an optional input the exporter baked
+            // a default into.
             let index = self
-                .inputs
+                .overridable_initializers
                 .iter()
-                .position(|input| input.name == *name)
-                .ok_or_else(|| OrtError::UnknownInputName {
+                .position(|initializer| initializer.name == *name)
+                .ok_or_else(|| OrtError::UnknownFeedName {
                     name: (*name).to_owned(),
-                    available: self.inputs.iter().map(|i| i.name.clone()).collect(),
+                    inputs: self.inputs.iter().map(|i| i.name.clone()).collect(),
+                    overridable_initializers: self
+                        .overridable_initializers
+                        .iter()
+                        .map(|i| i.name.clone())
+                        .collect(),
                 })?;
 
-            if fed[index] {
-                return Err(OrtError::DuplicateInput {
+            if overridden[index] {
+                return Err(OrtError::DuplicateInitializerOverride {
                     name: (*name).to_owned(),
                 });
             }
-            fed[index] = true;
+            overridden[index] = true;
 
-            let declared = &self.inputs[index].dimensions;
+            let declared = &self.overridable_initializers[index].dimensions;
             let actual = value.shape()?;
-            let compatible = actual.len() == declared.len()
-                && actual
-                    .iter()
-                    .zip(declared.iter())
-                    .all(|(actual, declared)| match declared {
-                        None => true,
-                        Some(expected) => *actual >= 0 && *actual as u64 == u64::from(*expected),
-                    });
-            if !compatible {
+            if !shape_matches_declaration(&actual, declared) {
                 error!(
-                    "Input {:?}: shape {:?} does not match the model's {:?}",
+                    "Overridable initializer {:?}: shape {:?} does not match the model's {:?}",
                     name, actual, declared
                 );
-                return Err(OrtError::InputShapeMismatch {
+                return Err(OrtError::InitializerShapeMismatch {
                     name: (*name).to_owned(),
                     actual,
                     expected: declared.clone(),
@@ -1111,6 +1265,9 @@ impl<'a> Session<'a> {
             }
         }
 
+        // No matching sweep over `overridden`: an overridable initializer that
+        // went unfed is the model using its own baked-in value, which is the
+        // entire point of the family.
         match fed.iter().position(|f| !f) {
             Some(missing) => Err(OrtError::MissingInput {
                 name: self.inputs[missing].name.clone(),
@@ -1261,6 +1418,34 @@ pub(crate) fn check_preallocated_output(
     }
 
     Ok(())
+}
+
+/// Whether a tensor's actual shape satisfies a declaration the model made.
+///
+/// Ranks must be equal, every **concrete** declared dimension must equal the
+/// actual extent, and a `None` -- a symbolic ("dynamic") dimension -- matches
+/// anything, because only the model can decide whether a particular extent works
+/// and it does that inside `Run`.
+///
+/// Extracted from `validate_inputs` when overridable initializers gained the
+/// same check: it was one expression applied to declared inputs, and the second
+/// caller would otherwise have been a transcription of it. Two copies of a
+/// comparison that has to treat `None` and a negative extent exactly alike is
+/// two places for them to drift.
+///
+/// The `*actual >= 0` guard is not redundant with the cast below it: `actual`
+/// comes from the C API as `i64` and a symbolic dimension is reported negative,
+/// so without it a `-1` would become a very large `u64` and could not be
+/// compared meaningfully against a declared extent.
+fn shape_matches_declaration(actual: &[i64], declared: &[Option<u32>]) -> bool {
+    actual.len() == declared.len()
+        && actual
+            .iter()
+            .zip(declared.iter())
+            .all(|(actual, declared)| match declared {
+                None => true,
+                Some(expected) => *actual >= 0 && *actual as u64 == u64::from(*expected),
+            })
 }
 
 /// The "no pre-allocated outputs" argument for `Session::run_inner`.
@@ -1646,6 +1831,62 @@ mod dangerous {
     pub(super) fn extract_outputs_count(session_ptr: *mut sys::OrtSession) -> Result<usize> {
         let f = api()?.SessionGetOutputCount.unwrap();
         extract_io_count(f, session_ptr)
+    }
+
+    /// How many initializers this model lets a caller override at run time.
+    ///
+    /// Deliberately **not** routed through [`extract_io_count`], and the reason
+    /// is the one line that function has which this one must not: it rejects a
+    /// count of zero as `"No nodes in model"`. That is a defensible reading for
+    /// inputs and outputs -- a graph with neither is not a model -- and it is
+    /// simply wrong here. Most models expose no overridable initializer at all,
+    /// so zero is the ordinary answer, and sharing the helper would have made
+    /// every such model fail to load.
+    pub(super) fn extract_overridable_initializers_count(
+        session_ptr: *mut sys::OrtSession,
+    ) -> Result<usize> {
+        let f = api()?.SessionGetOverridableInitializerCount.unwrap();
+
+        let mut count: usize = 0;
+        // SAFETY: `f` is the `SessionGetOverridableInitializerCount` slot read out
+        // of the loaded runtime's vtable, so its signature is the one this call
+        // site spells (`onnxruntime_c_api.h:1709`). `session_ptr` is the live
+        // `OrtSession` being constructed -- `with_model_from_*` established it
+        // non-null and nothing has released it, because the owning `Session` does
+        // not exist yet. `count` is a local borrowed uniquely and only written to.
+        let status = unsafe { f(session_ptr, &mut count) };
+        // SAFETY: `status` is the value `SessionGetOverridableInitializerCount`
+        // just returned, so it is null or an `OrtStatus` this process owns and has
+        // not released, and it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::InOutCount)?;
+        Ok(count)
+    }
+
+    /// One overridable initializer's name, element type and declared shape.
+    ///
+    /// Both C calls it makes have signatures identical to their input and output
+    /// counterparts, so this reuses [`extract_io_name`] and [`extract_io`]
+    /// verbatim rather than paralleling them: the guards those two carry --
+    /// `AllocatedName` freeing the allocator's buffer, `TypeInfo` releasing the
+    /// `OrtTypeInfo` on every `?` -- are exactly as load-bearing here as they are
+    /// there, and a second copy of them would be a second place for the release
+    /// to be got wrong.
+    pub(super) fn extract_overridable_initializer(
+        session_ptr: *mut sys::OrtSession,
+        allocator_ptr: *mut sys::OrtAllocator,
+        i: usize,
+    ) -> Result<OverridableInitializer> {
+        let name = {
+            let f = api()?.SessionGetOverridableInitializerName.unwrap();
+            extract_io_name(f, session_ptr, allocator_ptr, i)?
+        };
+        let f = api()?.SessionGetOverridableInitializerTypeInfo.unwrap();
+        let (initializer_type, dimensions) = extract_io(f, session_ptr, i)?;
+        Ok(OverridableInitializer {
+            name,
+            initializer_type,
+            dimensions,
+        })
     }
 
     fn extract_io_count(

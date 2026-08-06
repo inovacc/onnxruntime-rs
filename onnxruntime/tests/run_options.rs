@@ -317,10 +317,18 @@ fn options_carry_a_tag_and_report_the_same_errors_as_run() {
 
     // The crate's own validation runs before the C call on this path too.
     match session.run_with_options([("definitely-not-an-input", &input)], &options) {
-        Err(OrtError::UnknownInputName { name: reported, .. }) => {
+        Err(OrtError::UnknownFeedName {
+            name: reported,
+            overridable_initializers,
+            ..
+        }) => {
             assert_eq!(reported, "definitely-not-an-input");
+            assert!(
+                overridable_initializers.is_empty(),
+                "upsample.onnx exposes no overridable initializer"
+            );
         }
-        other => panic!("expected UnknownInputName, got {:?}", other.map(|_| "Ok")),
+        other => panic!("expected UnknownFeedName, got {:?}", other.map(|_| "Ok")),
     }
 
     let none: [(&str, &Value); 0] = [];

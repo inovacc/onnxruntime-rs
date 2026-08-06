@@ -277,7 +277,17 @@ fn a_successful_run_is_keyed_by_the_models_own_output_names() {
     ));
 }
 
-/// A name the model does not declare must be reported *with* the names it does.
+/// A name the model does not declare must be reported *with* the names it does
+/// -- **both** families of them.
+///
+/// The variant is `UnknownFeedName` rather than `UnknownInputName` because
+/// `Session::run` accepts two families of name since `docs/BACKLOG.md` BL-018:
+/// the declared inputs and the overridable initializers. `upsample.onnx` exposes
+/// none of the second kind, and the empty list is asserted rather than ignored --
+/// "this model has no tunables" is a fact about the model, and an implementation
+/// that had simply stopped populating the field would otherwise look identical.
+/// `UnknownInputName` still exists and is still raised, by `IoBinding::bind_input`,
+/// which accepts declared inputs only.
 #[test]
 fn an_unknown_input_name_carries_the_real_ones() {
     let environment = environment("run_failure_names");
@@ -287,11 +297,19 @@ fn an_unknown_input_name_carries_the_real_ones() {
     let input = Value::from_array(array.view().into_dyn()).unwrap();
 
     match session.run([("definitely-not-an-input", &input)]) {
-        Err(OrtError::UnknownInputName { name, available }) => {
+        Err(OrtError::UnknownFeedName {
+            name,
+            inputs,
+            overridable_initializers,
+        }) => {
             assert_eq!(name, "definitely-not-an-input");
-            assert_eq!(available, vec![session.inputs[0].name.clone()]);
+            assert_eq!(inputs, vec![session.inputs[0].name.clone()]);
+            assert!(
+                overridable_initializers.is_empty(),
+                "upsample.onnx exposes no overridable initializer, got {overridable_initializers:?}"
+            );
         }
-        other => panic!("expected UnknownInputName, got {:?}", other.map(|_| "Ok")),
+        other => panic!("expected UnknownFeedName, got {:?}", other.map(|_| "Ok")),
     }
 }
 

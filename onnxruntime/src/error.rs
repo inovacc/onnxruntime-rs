@@ -310,12 +310,22 @@ pub enum OrtError {
     #[error("Failed to check if tensor")]
     IsTensorCheck,
 
-    /// A name was passed to `Session::run` that the model does not declare as an
-    /// input.
+    /// A name was passed to [`IoBinding::bind_input`](crate::IoBinding::bind_input)
+    /// that the model does not declare as an input.
     ///
     /// The names the model *does* declare are carried along, because the
     /// overwhelmingly likely cause is a typo or a stale assumption about the
     /// graph, and the answer is one field away.
+    ///
+    /// # Deliberately *not* what `Session::run` reports
+    ///
+    /// `Session::run` raises [`OrtError::UnknownFeedName`] instead, because it
+    /// accepts a second family of names -- the model's overridable initializers
+    /// -- and this variant can only name the inputs. An `IoBinding` accepts
+    /// declared inputs and nothing else, so here the input list *is* the whole
+    /// set of acceptable names and this error says all there is to say. Extending
+    /// `IoBinding` to bind an overridable initializer is not done and not
+    /// measured; see `docs/BACKLOG.md` BL-018.
     #[error("the model has no input named {name:?}; its inputs are {available:?}")]
     UnknownInputName {
         /// The name the caller supplied.
@@ -346,6 +356,70 @@ pub enum OrtError {
     #[error("input {name:?} has shape {actual:?}, but the model declares {expected:?}")]
     InputShapeMismatch {
         /// The model input the value was supplied for.
+        name: String,
+        /// The shape the runtime reports for the supplied tensor.
+        actual: Vec<i64>,
+        /// The shape the model declares; `None` is a dynamic dimension.
+        expected: Vec<Option<u32>>,
+    },
+    /// A name was passed to [`Session::run`](crate::session::Session::run) that
+    /// the model neither declares as an input nor exposes as an overridable
+    /// initializer.
+    ///
+    /// **Both** lists are carried, because both are feedable and a caller who
+    /// only saw one of them would be told the truth about half the graph. ONNX
+    /// Runtime keeps them apart at the source: a genuinely optional input --
+    /// one exported with a baked-in default -- is reported by
+    /// `SessionGetOverridableInitializerCount` /
+    /// `SessionGetOverridableInitializerName` and is deliberately **absent** from
+    /// `SessionGetInputCount` (`onnxruntime_c_api.h:1709`, `:1772`), so listing
+    /// only the inputs would have named nothing a caller could use to reach it.
+    ///
+    /// Deliberately *not* [`OrtError::UnknownInputName`], which
+    /// [`IoBinding::bind_input`](crate::IoBinding::bind_input) still raises: a
+    /// binding accepts declared inputs only, so there the input list is the whole
+    /// set of acceptable names.
+    #[error(
+        "the model has no input or overridable initializer named {name:?}; its inputs are {inputs:?} and its overridable initializers are {overridable_initializers:?}"
+    )]
+    UnknownFeedName {
+        /// The name the caller supplied.
+        name: String,
+        /// Every input name the model declares, in the model's own order.
+        inputs: Vec<String>,
+        /// Every overridable initializer the model exposes, in the model's own
+        /// order. Empty for the many models that expose none.
+        overridable_initializers: Vec<String>,
+    },
+    /// The same overridable initializer received more than one override value.
+    ///
+    /// The sibling of [`OrtError::DuplicateInput`], and separate from it so the
+    /// message names what the caller actually fed. An overridable initializer is
+    /// **optional**, so unlike a duplicated input this is never accompanied by a
+    /// missing-value complaint elsewhere -- the mistake is entirely local to the
+    /// one name.
+    #[error("more than one value was supplied for the overridable initializer {name:?}")]
+    DuplicateInitializerOverride {
+        /// The overridable initializer that was fed twice.
+        name: String,
+    },
+    /// An override value's shape does not match the shape the model declares for
+    /// that overridable initializer.
+    ///
+    /// A `None` in `expected` is a symbolic ("dynamic") dimension, which matches
+    /// any extent; only the concrete ones are compared -- the same rule
+    /// [`OrtError::InputShapeMismatch`] applies to a declared input.
+    ///
+    /// It is a **separate variant** rather than a reuse of `InputShapeMismatch`
+    /// because the two name different things: an initializer the model already
+    /// holds a value for, versus an input it has none for. Telling a caller their
+    /// *input* `optional_input` is the wrong shape, when the model declares no
+    /// such input at all, would send them looking in the wrong list.
+    #[error(
+        "override for initializer {name:?} has shape {actual:?}, but the model declares {expected:?}"
+    )]
+    InitializerShapeMismatch {
+        /// The overridable initializer the value was supplied for.
         name: String,
         /// The shape the runtime reports for the supplied tensor.
         actual: Vec<i64>,
