@@ -1,0 +1,11 @@
+error[E0200]: the trait `TensorElement` requires an `unsafe impl` declaration
+  --> tests/ui/tensor_element_safe_impl.rs:46:1
+   |
+46 | impl TensorElement for Wide {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: the trait `TensorElement` enforces invariants that the compiler can't check. Review the trait documentation and make sure this implementation upholds those invariants before adding the `unsafe` keyword
+help: add `unsafe` to this trait implementation
+   |
+46 | unsafe impl TensorElement for Wide {
+   | ++++++

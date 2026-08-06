@@ -589,7 +589,42 @@ impl From<ElementType> for sys::ONNXTensorElementDataType {
 /// types simply have no corresponding Rust primitive. They are representable as
 /// [`ElementType`] values -- so a model using them can be *inspected* -- but
 /// this crate cannot yet move their data.
-pub trait TensorElement: Copy + 'static {
+///
+/// # Safety
+///
+/// This trait is `unsafe` because [`Value::try_view`] reads a runtime-owned
+/// buffer **as `Self`** on the strength of [`Self::ELEMENT_TYPE`] alone. The
+/// constant is not a label; it is a claim about `Self`'s Rust layout, and
+/// `try_view`'s only type check is `runtime_reported_type == Self::ELEMENT_TYPE`
+/// -- so a wrong constant is not caught anywhere else.
+///
+/// An implementor must therefore guarantee, for the `ELEMENT_TYPE` it names:
+///
+/// * **Same size.** `size_of::<Self>()` equals the runtime's element width for
+///   `ELEMENT_TYPE`. This is the one that turns into a buffer overrun: a
+///   contiguous run of `n` elements is `n * size_of::<Self>()` bytes to Rust and
+///   `n * runtime_width` bytes to the runtime, and `try_view` builds the view
+///   from the runtime's element *count*.
+/// * **Same alignment.** `align_of::<Self>()` is no stricter than the alignment
+///   the runtime gives that buffer. (`try_view` rejects a misaligned pointer, so
+///   a wrong answer here is an error rather than UB -- but it is still wrong.)
+/// * **Every bit pattern valid.** Every byte sequence of length
+///   `size_of::<Self>()` that the runtime can place in such a buffer must be a
+///   valid `Self`. The runtime fills these buffers from model files, execution
+///   providers and custom ops; nothing validates them against Rust's notion of
+///   a valid value. This is why `bool` is not implemented (see above), and why
+///   a type with a niche, a `NonZero*`, an enum, or a `char` must not be.
+///
+/// A safe wrapper is not enough: a `#[repr(C)] struct Wide { a: f32, b: f32 }`
+/// claiming `ElementType::Float` passes every check `try_view` performs -- the
+/// element types compare equal, the count matches, `align_of` is 4 -- and the
+/// resulting view spans twice the bytes the buffer holds.
+/// `tests/ui/tensor_element_safe_impl.rs` pins that this can no longer be
+/// written without `unsafe impl`.
+///
+/// Implementing this for a type this crate did not implement it for is
+/// therefore an assertion about the ONNX Runtime ABI, not about Rust.
+pub unsafe trait TensorElement: Copy + 'static {
     /// The ONNX element type whose in-memory representation is exactly `Self`.
     const ELEMENT_TYPE: ElementType;
 }
@@ -614,10 +649,24 @@ pub trait TypeToTensorElementDataType {
 /// [`TypeToTensorElementDataType::tensor_element_data_type`] to disagree about
 /// what a given Rust type is, which is the kind of drift that would hand the
 /// runtime a buffer under the wrong type tag.
+///
+/// The `TensorElement` half is an `unsafe impl`: the trait is `unsafe` because a
+/// wrong `ELEMENT_TYPE` is a buffer overrun in [`Value::try_view`], not a wrong
+/// label. What discharges that obligation for every line below is that each
+/// `$rust` is a Rust primitive whose representation is fixed by the language --
+/// `f32` is IEEE-754 binary32, `i32` is a two's-complement 32-bit integer, and
+/// so on -- and is *exactly* the C type ONNX Runtime uses for the matching
+/// `ONNXTensorElementDataType`. All ten have no invalid bit patterns, so any
+/// bytes the runtime can produce are a valid value.
 macro_rules! impl_tensor_element {
     ($($rust:ty => $variant:ident),* $(,)?) => {
         $(
-            impl TensorElement for $rust {
+            // SAFETY: see the macro's own documentation -- `$rust` is a Rust
+            // primitive with a language-fixed representation identical to the C
+            // type ORT uses for `ElementType::$variant`: same size, same
+            // alignment, and every bit pattern valid (none of the ten has a
+            // niche).
+            unsafe impl TensorElement for $rust {
                 const ELEMENT_TYPE: ElementType = ElementType::$variant;
             }
 

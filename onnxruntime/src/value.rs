@@ -181,13 +181,20 @@ impl Drop for TensorTypeAndShape {
 
 /// Reads the element type of a tensor `OrtValue` without borrowing a [`Value`].
 ///
-/// Shared with `OrtOwnedTensorExtractor`, which has a raw `OrtValue` handed to
-/// it by `Run` rather than a [`Value`], but needs the *same* element-type gate.
+/// It was `pub(crate)` and shared with `OrtOwnedTensorExtractor`, which received
+/// a raw `OrtValue` from `Run` rather than a [`Value`] but needed the *same*
+/// element-type gate. Task 6 deleted that type when `Session::run` started
+/// returning `Value`s, so the only caller left is [`Value::element_type`] in
+/// this module and the visibility is narrowed to match.
+///
+/// Kept as a function rather than folded into that one caller because its
+/// contract is about a raw `OrtValue`, not about a `Value`: stating it once here
+/// is what lets `element_type`'s own SAFETY comment discharge it in a line.
 ///
 /// # Safety
 ///
 /// `value` must be a live `OrtValue` this process owns and has not released.
-pub(crate) unsafe fn element_type_of(value: *const sys::OrtValue) -> Result<ElementType> {
+unsafe fn element_type_of(value: *const sys::OrtValue) -> Result<ElementType> {
     // SAFETY: forwarded verbatim from this function's own contract.
     let info = unsafe { TensorTypeAndShape::of(value) }?;
     info.element_type()
@@ -273,12 +280,23 @@ impl Value {
         T: TensorElement + Send,
         D: Dimension,
     {
-        // `TensorElement` is a safe trait, so an out-of-crate implementation
-        // could claim any element type for any Rust type. The ten below are the
-        // ones whose Rust representation really is the runtime's byte layout;
-        // anything else is refused here rather than being handed to C under a
-        // tag that does not describe it. (`String` in particular is not just
-        // unsupported: its data is `std::string[]`, not `T[]`.)
+        // This match reads `T::ELEMENT_TYPE` -- the *ONNX* type -- and refuses
+        // every value outside the ten this crate can hand to C as raw bytes. It
+        // is a capability check, not a layout check: it says nothing about `T`'s
+        // Rust representation, and a `T` claiming `Float` passes it whatever its
+        // size happens to be.
+        //
+        // What makes `T::ELEMENT_TYPE` describe `T`'s bytes is a different
+        // mechanism: `TensorElement` is an `unsafe trait`, and its `# Safety`
+        // section requires same size, same alignment and every-bit-pattern-valid
+        // for the type it names -- an obligation an out-of-crate implementor has
+        // to write `unsafe impl` to take on.
+        //
+        // Both are needed and they do different jobs: the trait's contract rules
+        // out a `T` whose bytes are not the runtime's, and this match rules out
+        // an element type this crate has no code path for. `String` is the one
+        // that could not be fixed by any `T`: its data is `std::string[]`, never
+        // `T[]`.
         match T::ELEMENT_TYPE {
             ElementType::Float
             | ElementType::Double
