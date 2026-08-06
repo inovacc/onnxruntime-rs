@@ -150,7 +150,6 @@ pub mod tensor;
 
 // Re-export
 pub use error::{OrtApiError, OrtError, Result};
-use sys::OnnxEnumInt;
 
 // Re-export ndarray as it's part of the public API anyway
 pub use ndarray;
@@ -161,11 +160,16 @@ lazy_static! {
     //         sys::OrtGetApiBase().as_ref().unwrap().GetApi.unwrap()(sys::ORT_API_VERSION)
     //     } as *mut sys::OrtApi)));
     static ref G_ORT_API: Arc<Mutex<AtomicPtr<sys::OrtApi>>> = {
-        let base: *const sys::OrtApiBase = unsafe { sys::OrtGetApiBase() };
-        assert_ne!(base, std::ptr::null());
-        let get_api: extern_system_fn!{ unsafe fn(u32) -> *const onnxruntime_sys::OrtApi } =
-            unsafe { (*base).GetApi.unwrap() };
-        let api: *const sys::OrtApi = unsafe { get_api(sys::ORT_API_VERSION) };
+        // `sys::OrtGetApiBase` no longer exists as a callable symbol: Plan 1's
+        // loader resolves it dynamically and keeps it private, exposing only
+        // `sys::runtime()?.api()`. This is the minimum substitution to compile
+        // against that -- it keeps the existing `Arc<Mutex<AtomicPtr<..>>>`
+        // singleton and panic-on-failure style as-is. Replacing this whole
+        // bootstrap (and every `g_ort()` call site) with direct
+        // `sys::runtime()?.api()` calls is Task 2's job, not this one's.
+        let api: *const sys::OrtApi = sys::runtime()
+            .expect("Failed to load the ONNX Runtime dynamic library")
+            .api();
         Arc::new(Mutex::new(AtomicPtr::new(api as *mut sys::OrtApi)))
     };
 }
@@ -246,6 +250,18 @@ mod onnxruntime {
                 sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_WARNING => Level::INFO,
                 sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR => Level::WARN,
                 sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_FATAL => Level::ERROR,
+                // `OrtLoggingLevel` is now a newtype wrapping a raw `c_int`, so
+                // the compiler can no longer prove the 5 documented severities
+                // are exhaustive. The C API defines no 6th level, and the rest
+                // of this callback already treats a contract violation from
+                // the runtime as fatal (see the `assert_ne!` calls above for
+                // null `category`/`code_location`/`message`/`logid`) rather
+                // than silently defaulting -- so an undocumented severity gets
+                // the same treatment instead of being invented a meaning.
+                _ => unreachable!(
+                    "undocumented OrtLoggingLevel {:?} from ONNX Runtime",
+                    severity
+                ),
             };
 
             assert_ne!(category, std::ptr::null());
@@ -291,15 +307,15 @@ mod onnxruntime {
 #[cfg_attr(windows, repr(i32))]
 pub enum LoggingLevel {
     /// Verbose log level
-    Verbose = sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_VERBOSE as OnnxEnumInt,
+    Verbose = sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_VERBOSE.0,
     /// Info log level
-    Info = sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_INFO as OnnxEnumInt,
+    Info = sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_INFO.0,
     /// Warning log level
-    Warning = sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_WARNING as OnnxEnumInt,
+    Warning = sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_WARNING.0,
     /// Error log level
-    Error = sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR as OnnxEnumInt,
+    Error = sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_ERROR.0,
     /// Fatal log level
-    Fatal = sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_FATAL as OnnxEnumInt,
+    Fatal = sys::OrtLoggingLevel::ORT_LOGGING_LEVEL_FATAL.0,
 }
 
 impl From<LoggingLevel> for sys::OrtLoggingLevel {
@@ -323,13 +339,13 @@ impl From<LoggingLevel> for sys::OrtLoggingLevel {
 #[cfg_attr(windows, repr(i32))]
 pub enum GraphOptimizationLevel {
     /// Disable optimization
-    DisableAll = sys::GraphOptimizationLevel::ORT_DISABLE_ALL as OnnxEnumInt,
+    DisableAll = sys::GraphOptimizationLevel::ORT_DISABLE_ALL.0,
     /// Basic optimization
-    Basic = sys::GraphOptimizationLevel::ORT_ENABLE_BASIC as OnnxEnumInt,
+    Basic = sys::GraphOptimizationLevel::ORT_ENABLE_BASIC.0,
     /// Extended optimization
-    Extended = sys::GraphOptimizationLevel::ORT_ENABLE_EXTENDED as OnnxEnumInt,
+    Extended = sys::GraphOptimizationLevel::ORT_ENABLE_EXTENDED.0,
     /// Add optimization
-    All = sys::GraphOptimizationLevel::ORT_ENABLE_ALL as OnnxEnumInt,
+    All = sys::GraphOptimizationLevel::ORT_ENABLE_ALL.0,
 }
 
 impl From<GraphOptimizationLevel> for sys::GraphOptimizationLevel {
@@ -352,31 +368,31 @@ impl From<GraphOptimizationLevel> for sys::GraphOptimizationLevel {
 #[cfg_attr(windows, repr(i32))]
 pub enum TensorElementDataType {
     /// 32-bit floating point, equivalent to Rust's `f32`
-    Float = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT as OnnxEnumInt,
+    Float = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT.0,
     /// Unsigned 8-bit int, equivalent to Rust's `u8`
-    Uint8 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 as OnnxEnumInt,
+    Uint8 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8.0,
     /// Signed 8-bit int, equivalent to Rust's `i8`
-    Int8 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 as OnnxEnumInt,
+    Int8 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8.0,
     /// Unsigned 16-bit int, equivalent to Rust's `u16`
-    Uint16 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16 as OnnxEnumInt,
+    Uint16 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16.0,
     /// Signed 16-bit int, equivalent to Rust's `i16`
-    Int16 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 as OnnxEnumInt,
+    Int16 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16.0,
     /// Signed 32-bit int, equivalent to Rust's `i32`
-    Int32 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 as OnnxEnumInt,
+    Int32 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32.0,
     /// Signed 64-bit int, equivalent to Rust's `i64`
-    Int64 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 as OnnxEnumInt,
+    Int64 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64.0,
     /// String, equivalent to Rust's `String`
-    String = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING as OnnxEnumInt,
+    String = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING.0,
     // /// Boolean, equivalent to Rust's `bool`
     // Bool = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL as OnnxEnumInt,
     // /// 16-bit floating point, equivalent to Rust's `f16`
     // Float16 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 as OnnxEnumInt,
     /// 64-bit floating point, equivalent to Rust's `f64`
-    Double = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE as OnnxEnumInt,
+    Double = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE.0,
     /// Unsigned 32-bit int, equivalent to Rust's `u32`
-    Uint32 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32 as OnnxEnumInt,
+    Uint32 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32.0,
     /// Unsigned 64-bit int, equivalent to Rust's `u64`
-    Uint64 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64 as OnnxEnumInt,
+    Uint64 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64.0,
     // /// Complex 64-bit floating point, equivalent to Rust's `???`
     // Complex64 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64 as OnnxEnumInt,
     // /// Complex 128-bit floating point, equivalent to Rust's `???`
@@ -498,9 +514,9 @@ impl<T: Utf8Data> TypeToTensorElementDataType for T {
 pub enum AllocatorType {
     // Invalid = sys::OrtAllocatorType::Invalid as i32,
     /// Device allocator
-    Device = sys::OrtAllocatorType::OrtDeviceAllocator as i32,
+    Device = sys::OrtAllocatorType::OrtDeviceAllocator.0,
     /// Arena allocator
-    Arena = sys::OrtAllocatorType::OrtArenaAllocator as i32,
+    Arena = sys::OrtAllocatorType::OrtArenaAllocator.0,
 }
 
 impl From<AllocatorType> for sys::OrtAllocatorType {
@@ -525,7 +541,7 @@ pub enum MemType {
     // CPUOutput = sys::OrtMemType::OrtMemTypeCPUOutput as i32,
     // CPU = sys::OrtMemType::OrtMemTypeCPU as i32,
     /// Default memory type
-    Default = sys::OrtMemType::OrtMemTypeDefault as i32,
+    Default = sys::OrtMemType::OrtMemTypeDefault.0,
 }
 
 impl From<MemType> for sys::OrtMemType {
