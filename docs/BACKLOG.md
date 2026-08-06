@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:005 (RFC 3339) 2026-08-06T13:02:57Z -->
+<!-- rev:006 (RFC 3339) 2026-08-06T13:45:31Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -324,39 +324,78 @@ field (separate, because they are optional and required inputs are not), and let
 
 ### BL-019 — `F16`/`Bf16` carry bits but not numbers: no `f32` conversion, so a FLOAT16 result cannot be read as a number
 
-**Status:** OPEN — deliberate scope boundary of Plan 3 T2-01, and a real gap for callers
+**Status:** CLOSED in Plan 3 T2-01b — conversion added, exhaustively and
+differentially tested
 **Area:** `onnxruntime/src/lib.rs` (`F16`, `Bf16`)
 **Found:** Plan 3 T2-01 self-review
 
 T2-01 made FLOAT16 and BFLOAT16 *movable* — `Value::from_array` accepts them and
-`Value::try_view::<F16>()` hands the buffer back — but the newtypes are storage
-only. Their entire API is `from_bits`/`to_bits`. There is no `From<f32>`, no
-`ToFloat`, no arithmetic and no ordering.
-
-That was the right boundary for the task: the `unsafe impl` is a claim about the
-ONNX Runtime ABI, and a half-precision numeric implementation is an unrelated
-second surface that would have to be verified against IEEE 754 on its own
-evidence. But the consequence is that the first thing a caller does with a
-FLOAT16 output — look at the numbers — is something they must implement
+`Value::try_view::<F16>()` hands the buffer back — but the newtypes were storage
+only. Their entire API was `from_bits`/`to_bits`. There was no `From<f32>`, no
+`ToFloat`, no arithmetic and no ordering, so the first thing a caller does with a
+FLOAT16 output — look at the numbers — was something they had to implement
 themselves, including subnormals, both infinities and the NaN encodings.
 
-**Fix, in preference order:**
+**What closed it (T2-01b), following fix option 1 above:**
 
-1. Add `F16::to_f32` / `F16::from_f32` (and the `Bf16` pair) as ordinary safe
-   functions, ported from ORT's own `ToFloatImpl`/`ToUint16Impl`
-   (`third_party/onnxruntime/include/onnxruntime/core/session/onnxruntime_float16.h:247`
-   onwards) so the rounding matches the runtime's, with a differential test
-   against a table of upstream's constants (`kOneBits`, `kMaxValueBits`, the
-   NaN/infinity encodings at `:72`-`:81` and `:360`-`:370`).
-2. *Or* add an optional, off-by-default `half` interop feature exposing
-   `From<F16> for half::f16` and back. Purely additive — it does not touch the
-   `unsafe impl`, which stays written against this crate's own newtype. Note the
-   version floor: `half`'s every-bit-pattern proof is its unconditional
-   `#[derive(FromBytes)]`, which exists only at `>= 2.7`; a loose `half = "2"`
-   would resolve to 2.4.1 where the derive is feature-gated.
+| Added | Direction | Exact? | Spelling |
+|---|---|---|---|
+| `F16::to_f32`, `impl From<F16> for f32` | widen | yes, all 65 536 | plain `From` |
+| `F16::from_f32_round_ties_to_even` | narrow | **no** | named constructor |
+| `Bf16::to_f32`, `impl From<Bf16> for f32` | widen | yes, all 65 536 | plain `From` |
+| `Bf16::from_f32_round_ties_to_even` | narrow | **no** | named constructor |
 
-Neither is a soundness question. `F16` and `Bf16` are sound as they stand; this
-is about usability.
+The asymmetric spelling is the point: widening cannot lose anything, narrowing
+loses a great deal, and `From` reads at the call site as "the same value in
+another type". No new runtime dependency — the implementation is arithmetic on
+`u16`/`u32` bit patterns.
+
+Rounding is IEEE `roundTiesToEven`, which is also what ORT itself does:
+`Float16Impl::ToUint16Impl` biases by `0xfff` and adds `mant_odd`
+(`third_party/onnxruntime/include/onnxruntime/core/session/onnxruntime_float16.h:277`-`:286`),
+and the bfloat16 half is term-for-term ORT's `U32 += (upper_bits & 1) +
+kRoundToNearest` (`:509`, constant at `:368`).
+
+Evidence, in descending order of strength:
+
+1. **Exhaustive round trip.** All 65 536 `F16` patterns (and all 65 536 `Bf16`)
+   widen to `f32` and narrow back **bit-exactly** — a self-checking property,
+   not a chosen assertion, since widening is provably lossless. Covers both
+   zeros, all 1 022 subnormals, both infinities and all 2 046 NaNs.
+2. **Differential test against `half` 2.7.1**, a dev-dependency *oracle only*
+   (see the comment in `onnxruntime/Cargo.toml`) — an implementation this crate
+   did not write. Exhaustive over all 65 536 patterns for widening; the
+   structured set (every binary16 and bfloat16 grid point, every exact midpoint
+   between neighbours, the named boundaries) plus a 1 000 000-pattern LCG sweep
+   of the whole `u32` space for narrowing.
+3. **Hand-written tables** for the values derivable from the format itself, and
+   four falsification mutations (subnormal renormalisation, ties-to-even in both
+   types, the NaN-to-infinity guard), each confirmed to turn the suite red.
+
+The differential test found a real three-way divergence in NaN payload
+propagation, which IEEE 754-2019 §6.2.3 leaves implementation-defined:
+
+| | widening | narrowing |
+|---|---|---|
+| this crate | payload kept verbatim | payload kept; quiet bit forced only if it would otherwise read as infinity |
+| `half` 2.7.1 | quiet bit forced | payload kept, quiet bit always forced |
+| ORT | payload kept for `Float16` (`:300`-`:310`); `Bfloat16` returns bare `quiet_NaN()` (`:517`-`:518`) | every NaN collapsed to `0x7E00` (`:266`) / `0x7FC1` (`:486`) |
+
+This crate keeps the bits, consistent with `F16` being documented as a storage
+type, and because it is what makes the exhaustive round trip exact rather than
+exact-for-63 490-of-65 536. Pinned by
+`float16_tests::the_one_place_this_crate_deliberately_differs_from_half`.
+
+Fix option 2 (an optional `half` interop feature exposing `From<F16> for
+half::f16`) was **not** taken and is not needed for this item; it remains
+available and purely additive. Note for whoever picks it up: `half`'s
+every-bit-pattern proof is its unconditional `#[derive(FromBytes)]`, which exists
+only at `>= 2.7`, so an interop feature would need `half = "2.7"` rather than
+`half = "2"`. The dev-dependency added here has no such floor because it is used
+as a numeric oracle, not as a soundness argument.
+
+This was never a soundness question. `F16` and `Bf16` were sound as they stood;
+this was usability.
 
 ---
 

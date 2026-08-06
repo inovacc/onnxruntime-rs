@@ -724,18 +724,33 @@ impl_tensor_element! {
 /// the element type most of the interesting models are actually stored in. This
 /// closes that gap for FLOAT16 and [`Bf16`] closes it for BFLOAT16.
 ///
-/// # This is storage, not arithmetic
+/// # This is storage plus conversion, not arithmetic
 ///
-/// There is deliberately no `From<f32>`, no `Add`, no `PartialOrd`: ONNX Runtime
-/// does the maths, and a half-precision arithmetic implementation in this crate
-/// would be a second, unverified numeric surface that nothing here needs. The
-/// whole type is [`from_bits`](F16::from_bits) and [`to_bits`](F16::to_bits) --
-/// the sixteen bits, carried verbatim in both directions.
+/// There is deliberately no `Add`, no `Mul`, no `PartialOrd`: ONNX Runtime does
+/// the maths, and a half-precision *arithmetic* implementation in this crate
+/// would be a second, unverified numeric surface that nothing here needs.
+///
+/// What there is, beyond the verbatim [`from_bits`](F16::from_bits) /
+/// [`to_bits`](F16::to_bits) pair, is conversion to and from `f32` -- without
+/// which a FLOAT16 result can move through this API but cannot be *read as a
+/// number*, which is the whole point of running the model. The two directions
+/// are deliberately spelled differently, because they are not equally safe:
+///
+/// * [`f32::from(F16)`](#impl-From<F16>-for-f32) / [`to_f32`](F16::to_f32) is a
+///   plain `From`, because widening binary16 to binary32 is **exact** for every
+///   one of the 65 536 patterns -- binary32 has a wider exponent range and more
+///   mantissa bits, so nothing is rounded and nothing overflows.
+/// * [`from_f32_round_ties_to_even`](F16::from_f32_round_ties_to_even) is a
+///   named constructor rather than a `From`, because narrowing **loses
+///   information** -- silently, and by a lot. `From` reads as "the same value in
+///   another type" at the call site; this conversion is not that, so it does not
+///   get that spelling.
 ///
 /// Consequently `PartialEq` compares **bit patterns, not IEEE values**: two NaNs
 /// with the same payload are equal (IEEE says they are not) and `+0.0` differs
 /// from `-0.0` (IEEE says they are equal). That is the right comparison for a
 /// storage type and the wrong one for a number; do not read it as the latter.
+/// Compare `f32::from(a)` with `f32::from(b)` if IEEE semantics are wanted.
 ///
 /// # Why a local newtype rather than `half::f16`
 ///
@@ -780,6 +795,232 @@ impl F16 {
     pub const fn to_bits(self) -> u16 {
         self.0
     }
+
+    /// Widen to `f32`. **Exact for every one of the 65 536 patterns** -- binary32
+    /// has both a wider exponent range and more mantissa bits than binary16, so
+    /// no value is rounded, none overflows, and none underflows.
+    ///
+    /// Behaviour of the awkward classes, stated rather than left to be inferred:
+    ///
+    /// * **Both zeros** keep their sign: `0x0000` is `+0.0`, `0x8000` is `-0.0`.
+    /// * **Subnormals** become *normal* `f32`s. A binary16 subnormal is
+    ///   `mantissa * 2^-24`, and `2^-24` is comfortably inside binary32's normal
+    ///   range, so the result is an ordinary finite number and not a subnormal.
+    /// * **Both infinities** stay infinities with their sign.
+    /// * **NaN payloads survive intact.** The ten mantissa bits are shifted into
+    ///   the top ten of binary32's twenty-three, and the quiet bit is the top
+    ///   mantissa bit in both formats -- so a signalling NaN widens to a
+    ///   signalling NaN and a quiet one to a quiet one, payload and all. That is
+    ///   what makes `F16 -> f32 -> F16` bit-exact for all 65 536 patterns
+    ///   (`float16_tests::every_f16_pattern_survives_the_f32_round_trip`), and it
+    ///   is what ORT does here too -- `Float16Impl::ToFloatImpl` shifts
+    ///   `(val & 0x7fff) << 13` and adjusts the exponent with no NaN branch that
+    ///   rewrites the mantissa
+    ///   (`third_party/onnxruntime/include/onnxruntime/core/session/onnxruntime_float16.h:300`-`:310`).
+    ///   The `half` crate differs: it sets the quiet bit on every NaN it widens.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use onnxruntime::F16;
+    ///
+    /// // 0x3C00 is 1.0 in binary16 (`kOneBits`, onnxruntime_float16.h:80).
+    /// assert_eq!(F16::from_bits(0x3C00).to_f32(), 1.0);
+    /// // `From` is the same conversion, and it is a `From` because it is exact.
+    /// assert_eq!(f32::from(F16::from_bits(0x7BFF)), 65504.0);
+    /// // A binary16 subnormal widens into an ordinary normal binary32.
+    /// assert!(f32::from(F16::from_bits(0x0001)).is_normal());
+    /// ```
+    #[must_use]
+    pub const fn to_f32(self) -> f32 {
+        let h = self.0 as u32;
+        let sign = (h & 0x8000) << 16;
+        let exponent = (h >> 10) & 0x1F;
+        let mantissa = h & 0x03FF;
+
+        let bits = if exponent == 0 {
+            if mantissa == 0 {
+                // Signed zero: no exponent, no mantissa, sign carried through.
+                sign
+            } else {
+                // Subnormal. Its value is exactly `mantissa * 2^-24`, which is a
+                // *normal* f32, so it has to be renormalised rather than
+                // reinterpreted: shift the mantissa until its leading 1 sits at
+                // bit 10, and pay for each shift with one exponent step.
+                //
+                // With the leading 1 at bit position `p` the value is
+                // `1.xxx * 2^(p - 24)`, so the biased f32 exponent is
+                // `p - 24 + 127 == p + 103`, and `p == 31 - leading_zeros`.
+                let leading_zeros = mantissa.leading_zeros();
+                let biased_exponent = 134 - leading_zeros;
+                let shifted = (mantissa << (leading_zeros - 21)) & 0x03FF;
+                sign | (biased_exponent << 23) | (shifted << 13)
+            }
+        } else if exponent == 0x1F {
+            // Infinity (mantissa 0) or NaN (mantissa non-zero). Both are the
+            // all-ones exponent in binary32 too, and the mantissa moves to the
+            // TOP of the wider field -- which puts binary16's quiet bit (0x0200,
+            // its top mantissa bit) on binary32's quiet bit (0x0040_0000, its
+            // top mantissa bit) and carries the payload with it.
+            sign | 0x7F80_0000 | (mantissa << 13)
+        } else {
+            // Normal. Rebias 15 -> 127 (`127 - 15 == 112`) and left-align the
+            // mantissa in the wider field.
+            sign | ((exponent + 112) << 23) | (mantissa << 13)
+        };
+
+        f32::from_bits(bits)
+    }
+
+    /// Narrow from `f32`, rounding to nearest with **ties to even** -- IEEE 754's
+    /// `roundTiesToEven`, the default rounding mode, and the one ONNX Runtime
+    /// itself uses for this conversion.
+    ///
+    /// That last claim is checkable rather than remembered: `Float16Impl::
+    /// ToUint16Impl` computes `mant_odd = (f.u >> 13) & 1`, adds a `0xfff`
+    /// rounding bias, then adds `mant_odd` before truncating
+    /// (`third_party/onnxruntime/include/onnxruntime/core/session/onnxruntime_float16.h:277`-`:286`)
+    /// -- "bias by half an ulp, plus one more when the surviving mantissa is
+    /// odd" is exactly ties-to-even, and is what the code below spells out
+    /// branch by branch. The subnormal path says so in words too: "as long as FP
+    /// addition is round-to-nearest-even this just works" (`:270`).
+    ///
+    /// # This is lossy, and the name says so
+    ///
+    /// binary16 has ten mantissa bits against binary32's twenty-three and a
+    /// maximum finite magnitude of `65504`. Most `f32`s therefore cannot be
+    /// represented, and the loss is not a rounding-error footnote: everything at
+    /// or above `65520` becomes infinity, and everything below `2^-25` becomes
+    /// zero. There is deliberately no `impl From<f32> for F16`, so this cannot
+    /// happen implicitly or read as value-preserving at the call site.
+    ///
+    /// # The full range, explicitly
+    ///
+    /// * **Ties round to even.** `2049.0` is exactly halfway between the
+    ///   representable `2048.0` and `2050.0`; it becomes `2048.0`, whose
+    ///   mantissa is even. `2051.0` is likewise halfway between `2050.0` and
+    ///   `2052.0` and becomes `2052.0`, for the same reason.
+    /// * **Overflow becomes infinity**, sign preserved -- including by rounding:
+    ///   `65520.0` is the midpoint between the largest finite binary16
+    ///   (`65504`) and the first unrepresentable step, and ties-to-even sends it
+    ///   *up*, to infinity.
+    /// * **Underflow becomes a subnormal, then a signed zero.** Values below
+    ///   `2^-14` are representable as subnormals down to `2^-24`; `2^-25` is an
+    ///   exact tie between `2^-24` and `0`, and ties-to-even sends it to zero.
+    /// * **Both zeros keep their sign**, and so does every value that underflows
+    ///   to zero: `-1e-30` becomes `-0.0`, not `+0.0`.
+    /// * **NaN stays NaN.** The top ten mantissa bits are kept, which preserves
+    ///   the quiet bit and as much payload as the field holds. If those ten bits
+    ///   are all zero -- the payload lived entirely in the thirteen bits being
+    ///   dropped -- the quiet bit is set anyway, because a zero mantissa with an
+    ///   all-ones exponent *is* infinity, and a NaN must never narrow into one.
+    ///   Nothing else is forced, so a signalling NaN that has bits to spare stays
+    ///   signalling.
+    ///
+    /// # Where the NaN rule differs from ORT's, and why
+    ///
+    /// The rounding above matches ONNX Runtime exactly. The **NaN** handling
+    /// deliberately does not: ORT collapses every `f32` NaN to the single
+    /// canonical quiet NaN `0x7E00` -- `val = (f.u > f32infty.u) ? 0x7e00 :
+    /// 0x7c00; // NaN->qNaN and Inf->Inf` (`onnxruntime_float16.h:266`) -- and
+    /// `half` keeps the payload but always sets the quiet bit. IEEE 754-2019
+    /// §6.2.3 leaves payload propagation to the implementation, so all three are
+    /// conforming.
+    ///
+    /// This crate keeps the bits because [`F16`] is documented as a **storage**
+    /// type, and because it is what makes `F16 -> f32 -> F16` bit-exact for all
+    /// 65 536 patterns. Nothing downstream depends on matching ORT here: this
+    /// conversion is what a *caller* uses to read a result, never something the
+    /// runtime sees.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use onnxruntime::F16;
+    ///
+    /// assert_eq!(F16::from_f32_round_ties_to_even(1.0).to_bits(), 0x3C00);
+    ///
+    /// // The long name is the point: this is where the value stops being the
+    /// // value. 2049 is an exact tie, and it rounds DOWN to the even mantissa.
+    /// assert_eq!(F16::from_f32_round_ties_to_even(2049.0).to_f32(), 2048.0);
+    /// // 100 000 has no binary16 at all.
+    /// assert_eq!(F16::from_f32_round_ties_to_even(1e5).to_f32(), f32::INFINITY);
+    /// ```
+    #[must_use]
+    pub const fn from_f32_round_ties_to_even(value: f32) -> Self {
+        let x = value.to_bits();
+        let sign = ((x >> 16) & 0x8000) as u16;
+        let exponent = (x >> 23) & 0xFF;
+        let mantissa = x & 0x007F_FFFF;
+
+        if exponent == 0xFF {
+            if mantissa == 0 {
+                return Self(sign | 0x7C00);
+            }
+            // NaN. Keep the top ten mantissa bits -- that is the quiet bit plus
+            // nine of payload -- and only force the quiet bit when keeping
+            // nothing would leave an all-zero mantissa, i.e. an infinity.
+            let payload = (mantissa >> 13) as u16;
+            let payload = if payload == 0 { 0x0200 } else { payload };
+            return Self(sign | 0x7C00 | payload);
+        }
+
+        // Rebias into binary16's range. `exponent - 127 + 15 == exponent - 112`,
+        // computed signed because it goes negative for everything subnormal.
+        let half_exponent = exponent as i32 - 112;
+
+        if half_exponent >= 0x1F {
+            // Larger than any finite binary16, before rounding is even
+            // considered: overflow to infinity, sign preserved.
+            return Self(sign | 0x7C00);
+        }
+
+        if half_exponent <= 0 {
+            // Subnormal territory, or too small even for that.
+            if 14 - half_exponent > 24 {
+                // Below half the smallest subnormal, so it cannot round up to
+                // one. Signed zero -- `-1e-30` must not become `+0.0`.
+                return Self(sign);
+            }
+            // Put the implicit leading 1 back and shift the whole significand
+            // down into the subnormal field.
+            let mantissa = mantissa | 0x0080_0000;
+            let shift = (14 - half_exponent) as u32;
+            let mut half_mantissa = mantissa >> shift;
+            // Ties to even: round up when the first dropped bit is set AND
+            // either something below it is set (not a tie) or the surviving low
+            // bit is 1 (a tie that must go to even). The mask is exactly
+            // "surviving low bit, plus every bit under the round bit".
+            let round_bit = 1u32 << (shift - 1);
+            if (mantissa & round_bit) != 0 && (mantissa & (3 * round_bit - 1)) != 0 {
+                half_mantissa += 1;
+            }
+            return Self(sign | half_mantissa as u16);
+        }
+
+        // Normal. The same ties-to-even test, with the round bit now fixed at
+        // the top of the thirteen bits being dropped.
+        let round_bit = 0x0000_1000u32;
+        let assembled = ((half_exponent as u32) << 10) | (mantissa >> 13);
+        if (mantissa & round_bit) != 0 && (mantissa & (3 * round_bit - 1)) != 0 {
+            // `+ 1` may carry out of the mantissa and into the exponent, which
+            // is the correct answer at every step -- including the last one,
+            // where 0x7BFF + 1 == 0x7C00 is infinity.
+            return Self(sign | (assembled + 1) as u16);
+        }
+        Self(sign | assembled as u16)
+    }
+}
+
+impl From<F16> for f32 {
+    /// Exact. See [`F16::to_f32`], which this delegates to -- one implementation,
+    /// so the free function and the trait cannot disagree.
+    ///
+    /// The reverse direction is deliberately **not** a `From`: see
+    /// [`F16::from_f32_round_ties_to_even`].
+    fn from(value: F16) -> Self {
+        value.to_f32()
+    }
 }
 
 /// Brain floating point (`BFLOAT16`) storage, byte-identical to ONNX Runtime's
@@ -807,6 +1048,110 @@ impl Bf16 {
     #[must_use]
     pub const fn to_bits(self) -> u16 {
         self.0
+    }
+
+    /// Widen to `f32`. **Exact**, and for a reason worth stating out loud rather
+    /// than leaving implicit in the shifts: **bfloat16 *is* the top sixteen bits
+    /// of an `f32`**. Same one sign bit, same eight exponent bits, same bias of
+    /// 127 -- only the mantissa is shorter, seven bits against twenty-three.
+    ///
+    /// So widening is `bits << 16` and nothing else. There is no renormalising
+    /// (a bfloat16 subnormal is an `f32` subnormal with the same encoding), no
+    /// rebiasing, no special case for the infinities, and NaN payloads move
+    /// across untouched with the quiet bit -- bfloat16's `0x0040`, the top of its
+    /// seven-bit mantissa -- landing exactly on binary32's `0x0040_0000`.
+    /// That makes `Bf16 -> f32 -> Bf16` bit-exact for all 65 536 patterns
+    /// (`float16_tests::every_bf16_pattern_survives_the_f32_round_trip`).
+    ///
+    /// ORT is stricter here and throws the payload away -- `BFloat16Impl::
+    /// ToFloatImpl` opens with `if (IsNaN()) return std::numeric_limits<float>::
+    /// quiet_NaN();`
+    /// (`third_party/onnxruntime/include/onnxruntime/core/session/onnxruntime_float16.h:517`-`:518`),
+    /// so a bfloat16 NaN loses both its payload and its sign. IEEE 754-2019
+    /// §6.2.3 permits either; see [`F16::from_f32_round_ties_to_even`] for why a
+    /// storage type keeps the bits.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use onnxruntime::Bf16;
+    ///
+    /// assert_eq!(Bf16::from_bits(0x3F80).to_f32(), 1.0);
+    /// // The defining property, spelled out: the bits move to the high half.
+    /// assert_eq!(f32::from(Bf16::from_bits(0x4049)).to_bits(), 0x4049_0000);
+    /// // And unlike binary16, bfloat16 keeps f32's exponent range -- so
+    /// // f32::MAX's exponent is representable and nothing overflows.
+    /// assert!(Bf16::from_f32_round_ties_to_even(3.0e38).to_f32().is_finite());
+    /// ```
+    #[must_use]
+    pub const fn to_f32(self) -> f32 {
+        f32::from_bits((self.0 as u32) << 16)
+    }
+
+    /// Narrow from `f32`, rounding to nearest with **ties to even**.
+    ///
+    /// # This is lossy, and the name says so
+    ///
+    /// Because bfloat16 is the top sixteen bits of an `f32`, narrowing keeps the
+    /// *whole exponent* -- the range is `f32`'s, so ordinary values do not
+    /// overflow to infinity or underflow to zero the way they do in
+    /// [`F16::from_f32_round_ties_to_even`]. What it throws away is precision:
+    /// sixteen of the twenty-three mantissa bits, leaving roughly two to three
+    /// decimal digits. It is still not a `From`, for exactly that reason.
+    ///
+    /// # The full range, explicitly
+    ///
+    /// * **Ties round to even**, implemented as the standard bias-then-truncate:
+    ///   add `0x7FFF` plus the low bit of the surviving half, then drop the
+    ///   bottom sixteen bits. The `+ low bit` is what turns round-half-up into
+    ///   round-half-to-even. This is ONNX Runtime's own expression, term for
+    ///   term: `U32 += (upper_bits & 1) + kRoundToNearest`
+    ///   (`third_party/onnxruntime/include/onnxruntime/core/session/onnxruntime_float16.h:509`)
+    ///   with `kRoundToNearest = 0x7FFFU` (`:368`).
+    /// * **Both zeros keep their sign**; `+0.0` and `-0.0` map to `0x0000` and
+    ///   `0x8000`.
+    /// * **Subnormals** on either side stay subnormals with the same exponent
+    ///   field, and an `f32` subnormal too small for bfloat16's seven mantissa
+    ///   bits rounds to a signed zero.
+    /// * **Both infinities** pass through unchanged. A finite `f32` within one
+    ///   rounding step of the largest finite bfloat16 rounds *up* to infinity,
+    ///   which the carry out of the mantissa produces on its own.
+    /// * **NaN stays NaN**, keeping the top seven mantissa bits -- quiet bit
+    ///   included. The arithmetic path is skipped for NaN precisely because
+    ///   adding a rounding bias to a NaN can carry into the exponent and produce
+    ///   an infinity, and only the all-zero-payload case forces the quiet bit,
+    ///   so a signalling NaN with bits to spare stays signalling. ORT instead
+    ///   collapses every NaN -- sign included -- to `kPositiveQNaNBits`
+    ///   (`onnxruntime_float16.h:486`-`:487`, constant at `:364`); see
+    ///   [`F16::from_f32_round_ties_to_even`] for why this crate keeps the bits.
+    #[must_use]
+    pub const fn from_f32_round_ties_to_even(value: f32) -> Self {
+        let x = value.to_bits();
+
+        if x & 0x7FFF_FFFF > 0x7F80_0000 {
+            // NaN: take the top sixteen bits verbatim, and force the quiet bit
+            // only if the seven surviving mantissa bits are all zero -- an
+            // all-ones exponent over an empty mantissa is infinity, and a NaN
+            // must never narrow into one.
+            let top = (x >> 16) as u16;
+            return Self(if top & 0x007F == 0 { top | 0x0040 } else { top });
+        }
+
+        // Round to nearest, ties to even: `0x7FFF` alone would round halves up;
+        // adding the surviving low bit turns a tie into "round up only when the
+        // result would otherwise be odd".
+        let rounded = x + 0x7FFF + ((x >> 16) & 1);
+        Self((rounded >> 16) as u16)
+    }
+}
+
+impl From<Bf16> for f32 {
+    /// Exact. See [`Bf16::to_f32`], which this delegates to.
+    ///
+    /// The reverse direction is deliberately **not** a `From`: see
+    /// [`Bf16::from_f32_round_ties_to_even`].
+    fn from(value: Bf16) -> Self {
+        value.to_f32()
     }
 }
 
@@ -1420,5 +1765,623 @@ mod float16_tests {
         assert_ne!(F16::from_bits(0x0000), F16::from_bits(0x8000));
         assert_eq!(Bf16::from_bits(0x7FC1), Bf16::from_bits(0x7FC1));
         assert_ne!(Bf16::from_bits(0x0000), Bf16::from_bits(0x8000));
+    }
+
+    // -- Conversion: the exhaustive, self-checking property ------------------
+
+    /// **The strongest evidence in this module**, and the reason it is stated as
+    /// a round trip rather than as a table of expected values.
+    ///
+    /// A hand-written `f32`/binary16 conversion and a hand-written test of it can
+    /// agree with each other and both be wrong -- the author's misreading of the
+    /// format lands in both. This assertion is not one the author chose: widening
+    /// binary16 to binary32 is *exact* (wider exponent, more mantissa bits, so
+    /// nothing rounds and nothing overflows), therefore narrowing back must
+    /// return the original bits for **every one of the 65 536 patterns**, and any
+    /// error in either direction that is not exactly cancelled by an equal and
+    /// opposite error in the other shows up here.
+    ///
+    /// That includes the classes a sampled test would skip: both zeros, all 1 022
+    /// subnormals, both infinities, and all 2 046 NaNs -- signalling ones
+    /// included, which is why [`F16::from_f32_round_ties_to_even`] forces the
+    /// quiet bit only when the payload would otherwise vanish entirely.
+    #[test]
+    fn every_f16_pattern_survives_the_f32_round_trip() {
+        for bits in 0u16..=u16::MAX {
+            let original = F16::from_bits(bits);
+            let widened = f32::from(original);
+            let narrowed = F16::from_f32_round_ties_to_even(widened);
+            assert_eq!(
+                narrowed.to_bits(),
+                bits,
+                "F16 {bits:#06x} -> f32 {:#010x} -> F16 {:#06x}",
+                widened.to_bits(),
+                narrowed.to_bits()
+            );
+        }
+    }
+
+    /// The same property for bfloat16, where it is nearly a tautology -- bfloat16
+    /// *is* the top sixteen bits of an `f32` -- but stated anyway, because
+    /// "nearly" is doing real work: the NaN branch of
+    /// [`Bf16::from_f32_round_ties_to_even`] skips the rounding arithmetic
+    /// entirely, and the rounding arithmetic itself must be a no-op when the
+    /// bottom sixteen bits are all zero. Both are only true if written that way.
+    #[test]
+    fn every_bf16_pattern_survives_the_f32_round_trip() {
+        for bits in 0u16..=u16::MAX {
+            let original = Bf16::from_bits(bits);
+            let widened = f32::from(original);
+            let narrowed = Bf16::from_f32_round_ties_to_even(widened);
+            assert_eq!(
+                narrowed.to_bits(),
+                bits,
+                "Bf16 {bits:#06x} -> f32 {:#010x} -> Bf16 {:#06x}",
+                widened.to_bits(),
+                narrowed.to_bits()
+            );
+        }
+    }
+
+    /// `to_f32` and `From` must be the same function, or a caller reading through
+    /// one and testing through the other proves nothing. Checked exhaustively
+    /// because it is free to do so.
+    #[test]
+    fn the_inherent_widening_and_the_from_impl_agree() {
+        for bits in 0u16..=u16::MAX {
+            assert_eq!(
+                F16::from_bits(bits).to_f32().to_bits(),
+                f32::from(F16::from_bits(bits)).to_bits()
+            );
+            assert_eq!(
+                Bf16::from_bits(bits).to_f32().to_bits(),
+                f32::from(Bf16::from_bits(bits)).to_bits()
+            );
+        }
+    }
+
+    // -- Conversion: the classes the round trip cannot pin down --------------
+    //
+    // The round trip above proves the two directions are inverse. It does NOT
+    // prove either one produces the right *number* -- a pair of conversions that
+    // both scaled by two would round-trip perfectly. These check the values
+    // against binary16 read straight off the format definition.
+
+    /// Widening, against values derivable from the format by hand: the exponent
+    /// bias is 15, the mantissa is ten bits with an implicit leading 1, and the
+    /// subnormal step is `2^-24`.
+    #[test]
+    fn f16_widens_to_the_values_the_format_defines() {
+        // Sign and zero.
+        assert_eq!(f32::from(F16::from_bits(0x0000)), 0.0);
+        assert!(f32::from(F16::from_bits(0x0000)).is_sign_positive());
+        assert_eq!(f32::from(F16::from_bits(0x8000)), 0.0);
+        assert!(
+            f32::from(F16::from_bits(0x8000)).is_sign_negative(),
+            "-0.0 must widen to -0.0, not +0.0"
+        );
+
+        // Normals. 0x3C00 is exponent 15 (unbiased 0), mantissa 0 -> 1.0.
+        assert_eq!(f32::from(F16::from_bits(0x3C00)), 1.0);
+        assert_eq!(f32::from(F16::from_bits(0xBC00)), -1.0);
+        assert_eq!(f32::from(F16::from_bits(0x4000)), 2.0);
+        assert_eq!(f32::from(F16::from_bits(0x3800)), 0.5);
+        // One ulp above 1.0: mantissa 1 of 1024.
+        assert_eq!(f32::from(F16::from_bits(0x3C01)), 1.0 + 1.0 / 1024.0);
+        // The largest finite binary16: exponent 30 (unbiased 15), mantissa all
+        // ones -> (2 - 2^-10) * 2^15 == 65504.
+        assert_eq!(f32::from(F16::from_bits(0x7BFF)), 65504.0);
+        // The smallest normal: exponent 1 (unbiased -14), mantissa 0.
+        assert_eq!(f32::from(F16::from_bits(0x0400)), 2.0_f32.powi(-14));
+
+        // Subnormals, which are `mantissa * 2^-24` and become NORMAL f32s.
+        assert_eq!(f32::from(F16::from_bits(0x0001)), 2.0_f32.powi(-24));
+        assert_eq!(f32::from(F16::from_bits(0x0002)), 2.0_f32.powi(-23));
+        assert_eq!(
+            f32::from(F16::from_bits(0x03FF)),
+            1023.0 * 2.0_f32.powi(-24)
+        );
+        assert!(
+            f32::from(F16::from_bits(0x0001)).is_normal(),
+            "a binary16 subnormal is a NORMAL binary32"
+        );
+        assert!(f32::from(F16::from_bits(0x8001)).is_sign_negative());
+
+        // Infinities.
+        assert_eq!(f32::from(F16::from_bits(0x7C00)), f32::INFINITY);
+        assert_eq!(f32::from(F16::from_bits(0xFC00)), f32::NEG_INFINITY);
+    }
+
+    /// NaN payloads widen intact -- the ten mantissa bits move to the top ten of
+    /// twenty-three, which puts binary16's quiet bit (`0x0200`) on binary32's
+    /// (`0x0040_0000`). So quiet stays quiet and signalling stays signalling.
+    #[test]
+    fn f16_nan_payloads_widen_intact() {
+        // Canonical quiet NaN.
+        let quiet = f32::from(F16::from_bits(0x7E00));
+        assert!(quiet.is_nan());
+        assert_eq!(quiet.to_bits(), 0x7FC0_0000);
+
+        // Signalling NaN: quiet bit clear, payload 1.
+        let signalling = f32::from(F16::from_bits(0x7C01));
+        assert!(signalling.is_nan());
+        assert_eq!(signalling.to_bits(), 0x7F80_2000);
+        assert_eq!(
+            signalling.to_bits() & 0x0040_0000,
+            0,
+            "a signalling binary16 NaN must not widen into a quiet binary32 NaN"
+        );
+
+        // A payload that uses the whole field, negative sign.
+        let loud = f32::from(F16::from_bits(0xFFFF));
+        assert!(loud.is_nan());
+        assert!(loud.is_sign_negative());
+        assert_eq!(loud.to_bits(), 0xFFFF_E000);
+    }
+
+    /// Narrowing, at the boundaries. Every expected value below is derived from
+    /// the format, not observed from the implementation:
+    /// binary16's largest finite is `65504`, its smallest normal is `2^-14`, its
+    /// smallest subnormal is `2^-24`, and ties go to the even mantissa.
+    #[test]
+    fn f16_narrowing_rounds_ties_to_even() {
+        let n = F16::from_f32_round_ties_to_even;
+
+        // Exactly representable values are unchanged.
+        assert_eq!(n(1.0).to_bits(), 0x3C00);
+        assert_eq!(n(-1.0).to_bits(), 0xBC00);
+        assert_eq!(n(0.0).to_bits(), 0x0000);
+        assert_eq!(n(-0.0).to_bits(), 0x8000);
+        assert_eq!(n(65504.0).to_bits(), 0x7BFF);
+
+        // Above 2048 the binary16 step is 2, so 2049 and 2051 are exact ties.
+        // 2048 has an even mantissa (0) and 2052 has an even mantissa (2), so
+        // the two ties round in OPPOSITE directions -- which is the whole point
+        // of ties-to-even and is what a round-half-up implementation gets wrong.
+        assert_eq!(n(2048.0).to_bits(), 0x6800);
+        assert_eq!(n(2050.0).to_bits(), 0x6801);
+        assert_eq!(n(2052.0).to_bits(), 0x6802);
+        assert_eq!(n(2049.0).to_bits(), 0x6800, "tie DOWN to the even mantissa");
+        assert_eq!(n(2051.0).to_bits(), 0x6802, "tie UP to the even mantissa");
+        // Not a tie: strictly nearer 2050.
+        assert_eq!(n(2049.5).to_bits(), 0x6801);
+    }
+
+    /// Overflow and underflow, which are where a narrowing conversion stops
+    /// being "a bit less precise" and starts destroying the value outright.
+    #[test]
+    fn f16_narrowing_overflows_and_underflows_as_the_format_requires() {
+        let n = F16::from_f32_round_ties_to_even;
+
+        // 65520 is the exact midpoint between the largest finite binary16
+        // (65504) and the next step up (65536, unrepresentable). Ties-to-even
+        // sends it up -- to infinity, whose mantissa field is even.
+        assert_eq!(n(65519.0).to_bits(), 0x7BFF);
+        assert_eq!(
+            n(65520.0).to_bits(),
+            0x7C00,
+            "the tie rounds up to infinity"
+        );
+        assert_eq!(n(65536.0).to_bits(), 0x7C00);
+        assert_eq!(n(1e30).to_bits(), 0x7C00);
+        assert_eq!(n(-1e30).to_bits(), 0xFC00, "overflow keeps its sign");
+        assert_eq!(n(f32::INFINITY).to_bits(), 0x7C00);
+        assert_eq!(n(f32::NEG_INFINITY).to_bits(), 0xFC00);
+
+        // The subnormal floor. 2^-24 is the smallest subnormal; 2^-25 is the
+        // exact midpoint between it and zero, and zero is the even one.
+        assert_eq!(n(2.0_f32.powi(-14)).to_bits(), 0x0400, "smallest normal");
+        assert_eq!(n(2.0_f32.powi(-24)).to_bits(), 0x0001, "smallest subnormal");
+        assert_eq!(
+            n(2.0_f32.powi(-25)).to_bits(),
+            0x0000,
+            "the tie rounds to 0"
+        );
+        assert_eq!(
+            n(1.5 * 2.0_f32.powi(-25)).to_bits(),
+            0x0001,
+            "above the midpoint, so it rounds up to the subnormal"
+        );
+        assert_eq!(n(2.0_f32.powi(-30)).to_bits(), 0x0000);
+        assert_eq!(
+            n(-2.0_f32.powi(-30)).to_bits(),
+            0x8000,
+            "underflow keeps its sign: -tiny is -0.0, not +0.0"
+        );
+        // An f32 subnormal is far below binary16's floor.
+        assert_eq!(n(f32::from_bits(1)).to_bits(), 0x0000);
+    }
+
+    /// A NaN must never narrow into an infinity, which is the one way this
+    /// conversion could turn a "no answer" into a plausible-looking answer.
+    #[test]
+    fn f16_narrowing_never_turns_a_nan_into_an_infinity() {
+        let n = F16::from_f32_round_ties_to_even;
+
+        // Canonical quiet NaN keeps its quiet bit.
+        assert_eq!(n(f32::NAN).to_bits() & 0x7C00, 0x7C00);
+        assert_ne!(
+            n(f32::NAN).to_bits() & 0x03FF,
+            0,
+            "still a NaN, not infinity"
+        );
+        assert_eq!(n(f32::from_bits(0x7FC0_0000)).to_bits(), 0x7E00);
+
+        // The dangerous case: the entire payload lives in the thirteen bits
+        // being dropped, so the surviving mantissa is zero. The quiet bit is
+        // forced rather than letting the result read as infinity.
+        let payload_lost = f32::from_bits(0x7F80_0001);
+        assert!(payload_lost.is_nan());
+        assert_eq!(n(payload_lost).to_bits(), 0x7E00);
+        assert_ne!(n(payload_lost).to_bits(), 0x7C00);
+
+        // A payload with bits to spare is NOT force-quieted: signalling in,
+        // signalling out. (This is a deliberate difference from the `half`
+        // crate, which quiets unconditionally -- see the differential test.)
+        let signalling = f32::from_bits(0x7F90_0000);
+        assert!(signalling.is_nan());
+        assert_eq!(n(signalling).to_bits(), 0x7C80);
+        assert_eq!(n(signalling).to_bits() & 0x0200, 0);
+
+        // Sign is carried.
+        assert_eq!(n(f32::from_bits(0xFFC0_0000)).to_bits(), 0xFE00);
+    }
+
+    /// bfloat16 is the top sixteen bits of an `f32`, so the widening assertions
+    /// are all "the low sixteen bits are zero and the rest is unchanged". Stated
+    /// explicitly rather than left implicit in a shift.
+    #[test]
+    fn bf16_widens_by_taking_the_top_sixteen_bits_of_an_f32() {
+        assert_eq!(f32::from(Bf16::from_bits(0x3F80)), 1.0);
+        assert_eq!(f32::from(Bf16::from_bits(0xBF80)), -1.0);
+        assert_eq!(f32::from(Bf16::from_bits(0x4000)), 2.0);
+        assert_eq!(f32::from(Bf16::from_bits(0x0000)), 0.0);
+        assert!(f32::from(Bf16::from_bits(0x8000)).is_sign_negative());
+        assert_eq!(f32::from(Bf16::from_bits(0x7F80)), f32::INFINITY);
+        assert_eq!(f32::from(Bf16::from_bits(0xFF80)), f32::NEG_INFINITY);
+        assert!(f32::from(Bf16::from_bits(0x7FC0)).is_nan());
+
+        // The defining property, checked over every pattern: the result is the
+        // pattern in the high half and nothing in the low half.
+        for bits in 0u16..=u16::MAX {
+            assert_eq!(
+                f32::from(Bf16::from_bits(bits)).to_bits(),
+                u32::from(bits) << 16
+            );
+        }
+
+        // bfloat16 keeps f32's exponent range, so its subnormals are f32
+        // subnormals -- unlike binary16's, which widen into normals.
+        assert!(f32::from(Bf16::from_bits(0x0001)).is_subnormal());
+    }
+
+    /// bfloat16 narrowing: same ties-to-even rule, but the exponent survives, so
+    /// the failure modes are precision loss rather than overflow.
+    #[test]
+    fn bf16_narrowing_rounds_ties_to_even() {
+        let n = Bf16::from_f32_round_ties_to_even;
+
+        assert_eq!(n(1.0).to_bits(), 0x3F80);
+        assert_eq!(n(-1.0).to_bits(), 0xBF80);
+        assert_eq!(n(0.0).to_bits(), 0x0000);
+        assert_eq!(n(-0.0).to_bits(), 0x8000);
+        assert_eq!(n(f32::INFINITY).to_bits(), 0x7F80);
+        assert_eq!(n(f32::NEG_INFINITY).to_bits(), 0xFF80);
+
+        // 0x3F80_8000 is the exact midpoint between bfloat16 0x3F80 and 0x3F81.
+        // 0x3F80 has the even mantissa, so the tie goes DOWN.
+        assert_eq!(n(f32::from_bits(0x3F80_8000)).to_bits(), 0x3F80);
+        // 0x3F81_8000 is the midpoint between 0x3F81 (odd) and 0x3F82 (even),
+        // so the same rule sends this one UP.
+        assert_eq!(n(f32::from_bits(0x3F81_8000)).to_bits(), 0x3F82);
+        // Just above a midpoint is not a tie at all.
+        assert_eq!(n(f32::from_bits(0x3F80_8001)).to_bits(), 0x3F81);
+
+        // f32::MAX is above the midpoint between the largest finite bfloat16 and
+        // the next step, so it rounds up -- and the next step is infinity.
+        assert_eq!(n(f32::MAX).to_bits(), 0x7F80);
+        assert_eq!(n(f32::MIN).to_bits(), 0xFF80);
+
+        // An f32 subnormal stays a bfloat16 subnormal when it has the bits for
+        // it, and rounds to a signed zero when it does not.
+        assert_eq!(n(f32::from_bits(0x0001_0000)).to_bits(), 0x0001);
+        assert_eq!(n(f32::from_bits(0x8000_0001)).to_bits(), 0x8000);
+    }
+
+    /// The bfloat16 NaN rule, which is [`F16`]'s: keep the payload, and force the
+    /// quiet bit only when keeping nothing would leave an infinity.
+    #[test]
+    fn bf16_narrowing_never_turns_a_nan_into_an_infinity() {
+        let n = Bf16::from_f32_round_ties_to_even;
+
+        assert_eq!(n(f32::from_bits(0x7FC0_0000)).to_bits(), 0x7FC0);
+        assert!(n(f32::NAN).to_bits() & 0x007F != 0);
+
+        // Payload entirely in the sixteen dropped bits: quiet bit forced.
+        let payload_lost = f32::from_bits(0x7F80_0001);
+        assert!(payload_lost.is_nan());
+        assert_eq!(n(payload_lost).to_bits(), 0x7FC0);
+        assert_ne!(n(payload_lost).to_bits(), 0x7F80);
+
+        // Payload with bits to spare, quiet bit clear: stays signalling.
+        let signalling = f32::from_bits(0x7F81_0000);
+        assert!(signalling.is_nan());
+        assert_eq!(n(signalling).to_bits(), 0x7F81);
+        assert_eq!(n(signalling).to_bits() & 0x0040, 0);
+
+        assert_eq!(n(f32::from_bits(0xFFC0_0000)).to_bits(), 0xFFC0);
+    }
+
+    // -- Conversion: differential test against an implementation this crate
+    //    did not write -------------------------------------------------------
+    //
+    // `half` is a DEV-dependency only (see this crate's Cargo.toml). It is not
+    // in the public API and the "local newtype, not `half::f16`" decision stands
+    // -- what it is doing here is being the one thing a local newtype cannot be:
+    // a second, independently written implementation of the same IEEE
+    // conversions. The exhaustive round trip above proves the two directions are
+    // inverse; the hand-written tables prove a handful of values; this proves the
+    // whole mapping matches somebody else's reading of the standard.
+
+    /// The f32 bit patterns worth checking on purpose, as opposed to by luck: the
+    /// image of every binary16 value, every exact midpoint between neighbouring
+    /// binary16 values (the ties, where a round-half-up implementation diverges
+    /// from a round-half-even one), and the named boundaries.
+    fn structured_f32_bits() -> Vec<u32> {
+        let mut out = Vec::with_capacity(200_000);
+
+        for bits in 0u16..=u16::MAX {
+            let lower = F16::from_bits(bits).to_f32();
+            out.push(lower.to_bits());
+            if bits == u16::MAX {
+                continue;
+            }
+            let upper = F16::from_bits(bits + 1).to_f32();
+            if lower.is_finite() && upper.is_finite() {
+                // Both operands carry at most 11 significant bits, so the sum
+                // needs at most 12 and f32 has 24: the midpoint is exact.
+                out.push(((lower + upper) * 0.5).to_bits());
+            }
+        }
+
+        // The same for bfloat16's grid, which lives at a completely different
+        // set of exponents.
+        for bits in 0u16..=u16::MAX {
+            let lower = Bf16::from_bits(bits).to_f32();
+            out.push(lower.to_bits());
+            if bits == u16::MAX {
+                continue;
+            }
+            let upper = Bf16::from_bits(bits + 1).to_f32();
+            if lower.is_finite() && upper.is_finite() {
+                out.push(((lower + upper) * 0.5).to_bits());
+            }
+        }
+
+        out.extend(
+            [
+                0.0f32,
+                -0.0,
+                1.0,
+                -1.0,
+                65504.0,
+                65519.0,
+                65520.0,
+                65536.0,
+                2049.0,
+                2051.0,
+                1e30,
+                -1e30,
+                f32::MAX,
+                f32::MIN,
+                f32::MIN_POSITIVE,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                2.0f32.powi(-14),
+                2.0f32.powi(-24),
+                2.0f32.powi(-25),
+                2.0f32.powi(-26),
+            ]
+            .iter()
+            .map(|v| v.to_bits()),
+        );
+        // f32 subnormals, which are far below binary16's floor and right at
+        // bfloat16's.
+        out.extend([1u32, 2, 0x0000_FFFF, 0x0001_0000, 0x0080_0000, 0x8000_0001]);
+        out
+    }
+
+    /// A deterministic sweep of the whole `u32` space. An LCG over the raw bits
+    /// -- not "a random float in 0..1" -- so the sample lands on every exponent
+    /// and every mantissa pattern rather than clustering near 1.0, which is
+    /// exactly where a narrowing conversion is least interesting.
+    fn swept_f32_bits(count: u32) -> impl Iterator<Item = u32> {
+        let mut state: u32 = 0x1234_5678;
+        (0..count).map(move |_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            state
+        })
+    }
+
+    /// Every non-NaN pattern, both directions of the exponent range. NaNs are
+    /// held out and checked separately by
+    /// [`the_one_place_this_crate_deliberately_differs_from_half`], which
+    /// documents why.
+    #[test]
+    fn f16_widening_agrees_with_half_for_every_non_nan_pattern() {
+        let mut checked = 0u32;
+        for bits in 0u16..=u16::MAX {
+            let mine = F16::from_bits(bits).to_f32();
+            let theirs = half::f16::from_bits(bits).to_f32();
+            if mine.is_nan() {
+                assert!(theirs.is_nan(), "F16 {bits:#06x} is a NaN in only one impl");
+                continue;
+            }
+            checked += 1;
+            assert_eq!(
+                mine.to_bits(),
+                theirs.to_bits(),
+                "F16 {bits:#06x}: this crate widened to {:#010x}, half to {:#010x}",
+                mine.to_bits(),
+                theirs.to_bits()
+            );
+        }
+        // 65 536 patterns less the 2 046 NaNs (2 x 1 023 payloads).
+        assert_eq!(checked, 65_536 - 2_046);
+    }
+
+    #[test]
+    fn bf16_widening_agrees_with_half_for_every_non_nan_pattern() {
+        let mut checked = 0u32;
+        for bits in 0u16..=u16::MAX {
+            let mine = Bf16::from_bits(bits).to_f32();
+            let theirs = half::bf16::from_bits(bits).to_f32();
+            if mine.is_nan() {
+                assert!(theirs.is_nan());
+                continue;
+            }
+            checked += 1;
+            assert_eq!(mine.to_bits(), theirs.to_bits(), "Bf16 {bits:#06x}");
+        }
+        // 65 536 less the 254 NaNs (2 x 127 payloads).
+        assert_eq!(checked, 65_536 - 254);
+    }
+
+    /// The divergence the differential test found, pinned so it is a decision on
+    /// the record rather than an accident nobody noticed.
+    ///
+    /// `half` **quiets a NaN whenever it converts one**, in both directions.
+    /// This crate does not: it carries the mantissa across verbatim and forces
+    /// the quiet bit only when the target field is too narrow to hold any of the
+    /// payload, because an all-zero mantissa under an all-ones exponent is an
+    /// infinity and a NaN must never become one.
+    ///
+    /// Both are defensible readings. IEEE 754-2019 §6.2.3 leaves NaN payload
+    /// propagation to the implementation, and the §5.4.2 rule `half` follows --
+    /// `convertFormat` on a signalling NaN returns a *quiet* NaN -- is stated
+    /// together with signalling the invalid-operation exception. Rust models no
+    /// floating-point exception flags at all, so that half of the rule cannot be
+    /// performed; quieting without signalling discards information and delivers
+    /// nothing in exchange.
+    ///
+    /// The reading this crate takes is the one its documentation already commits
+    /// to for [`F16`]: it is a **storage** type whose bits come from model files,
+    /// execution providers and custom ops, and it carries them verbatim. That is
+    /// also what makes `F16 -> f32 -> F16` bit-exact for all 65 536 patterns
+    /// rather than for 63 490 of them.
+    #[test]
+    fn the_one_place_this_crate_deliberately_differs_from_half() {
+        // Widening a SIGNALLING binary16 NaN (quiet bit clear, payload 1).
+        let mine = F16::from_bits(0x7C01).to_f32();
+        let theirs = half::f16::from_bits(0x7C01).to_f32();
+        assert!(mine.is_nan() && theirs.is_nan());
+        assert_eq!(
+            mine.to_bits(),
+            0x7F80_2000,
+            "payload kept, still signalling"
+        );
+        assert_eq!(theirs.to_bits(), 0x7FC0_2000, "half set the quiet bit");
+
+        // Which is exactly why `half` cannot round-trip a signalling NaN and
+        // this crate can.
+        assert_eq!(
+            F16::from_f32_round_ties_to_even(mine).to_bits(),
+            0x7C01,
+            "this crate round-trips the signalling NaN"
+        );
+        assert_eq!(
+            half::f16::from_f32(theirs).to_bits(),
+            0x7E01,
+            "half's round trip quiets it"
+        );
+
+        // Same story for bfloat16.
+        let mine = Bf16::from_bits(0x7F81).to_f32();
+        let theirs = half::bf16::from_bits(0x7F81).to_f32();
+        assert!(mine.is_nan() && theirs.is_nan());
+        assert_eq!(mine.to_bits(), 0x7F81_0000);
+        assert_eq!(theirs.to_bits(), 0x7FC1_0000);
+        assert_eq!(Bf16::from_f32_round_ties_to_even(mine).to_bits(), 0x7F81);
+
+        // And where the payload CANNOT survive, both agree -- a NaN never
+        // becomes an infinity in either implementation.
+        let payload_lost = f32::from_bits(0x7F80_0001);
+        assert_eq!(
+            F16::from_f32_round_ties_to_even(payload_lost).to_bits(),
+            half::f16::from_f32(payload_lost).to_bits()
+        );
+    }
+
+    /// Narrowing, over the structured set plus a million swept patterns.
+    ///
+    /// **NaN inputs are excluded from the bit comparison on purpose**, and the
+    /// exclusion is checked rather than assumed: `half` quiets every narrowed NaN
+    /// unconditionally, this crate quiets one only when the surviving payload
+    /// would otherwise be empty (which is what makes the exhaustive
+    /// `F16 -> f32 -> F16` round trip exact for signalling NaNs). IEEE 754 leaves
+    /// NaN payload propagation to the implementation, so this is a difference,
+    /// not a defect -- but both must still produce a NaN, and that is asserted.
+    #[test]
+    fn f16_narrowing_agrees_with_half_on_every_non_nan_pattern_tested() {
+        let mut checked = 0u64;
+        let mut nans = 0u64;
+        for raw in structured_f32_bits()
+            .into_iter()
+            .chain(swept_f32_bits(1_000_000))
+        {
+            let value = f32::from_bits(raw);
+            let mine = F16::from_f32_round_ties_to_even(value);
+            let theirs = half::f16::from_f32(value);
+            if value.is_nan() {
+                nans += 1;
+                assert!(
+                    f32::from(mine).is_nan() && theirs.is_nan(),
+                    "f32 {raw:#010x} is a NaN and must narrow to one"
+                );
+                continue;
+            }
+            checked += 1;
+            assert_eq!(
+                mine.to_bits(),
+                theirs.to_bits(),
+                "f32 {raw:#010x} ({value:e}): this crate gave {:#06x}, half gave {:#06x}",
+                mine.to_bits(),
+                theirs.to_bits()
+            );
+        }
+        assert!(checked > 1_100_000, "sample was smaller than intended");
+        assert!(
+            nans > 0,
+            "the sweep never produced a NaN, so the NaN branch of this test never ran"
+        );
+    }
+
+    #[test]
+    fn bf16_narrowing_agrees_with_half_on_every_non_nan_pattern_tested() {
+        let mut checked = 0u64;
+        let mut nans = 0u64;
+        for raw in structured_f32_bits()
+            .into_iter()
+            .chain(swept_f32_bits(1_000_000))
+        {
+            let value = f32::from_bits(raw);
+            let mine = Bf16::from_f32_round_ties_to_even(value);
+            let theirs = half::bf16::from_f32(value);
+            if value.is_nan() {
+                nans += 1;
+                assert!(f32::from(mine).is_nan() && theirs.is_nan());
+                continue;
+            }
+            checked += 1;
+            assert_eq!(
+                mine.to_bits(),
+                theirs.to_bits(),
+                "f32 {raw:#010x} ({value:e}): this crate gave {:#06x}, half gave {:#06x}",
+                mine.to_bits(),
+                theirs.to_bits()
+            );
+        }
+        assert!(checked > 1_100_000, "sample was smaller than intended");
+        assert!(nans > 0, "the sweep never produced a NaN");
     }
 }

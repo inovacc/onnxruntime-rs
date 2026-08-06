@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:009 (RFC 3339) 2026-08-06T13:02:57Z -->
+<!-- rev:010 (RFC 3339) 2026-08-06T13:45:31Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -268,17 +268,34 @@ crate has no code path for however sound the `TensorElement` impl is — pinned 
 `value::tests::from_array_still_rejects_an_element_type_the_crate_has_no_path_for`,
 which builds a genuinely sound impl for `FLOAT8E4M3FN` and watches it be refused.
 
-### `Float16` and `Bfloat16` are storage-only: no arithmetic, and no `f32` conversion
+### `Float16` and `Bfloat16` convert to and from `f32`, but have no arithmetic
 
 Since Plan 3 T2-01 these two *can* be moved, through the `#[repr(transparent)]`
 newtypes `F16` and `Bf16` (over `u16`, which is exactly what ONNX Runtime's
-`Float16_t`/`BFloat16_t` are). What they carry is bits, not numbers: the whole
-API is `from_bits`/`to_bits`, and there is deliberately no `From<f32>`, no
-arithmetic and no ordering, because ONNX Runtime does the maths and a
-half-precision numeric implementation here would be a second unverified surface.
+`Float16_t`/`BFloat16_t` are), and since T2-01b they can also be *read as
+numbers*: `f32::from(F16)` / `F16::to_f32` widen exactly, and
+`F16::from_f32_round_ties_to_even` narrows with IEEE `roundTiesToEven`. Both
+`Bf16` equivalents exist. That closed `docs/BACKLOG.md` **BL-019**.
 
-A caller who needs to *read* a FLOAT16 result as an `f32` therefore has to do the
-decode itself today. Tracked as `docs/BACKLOG.md` **BL-019**.
+What remains deliberately absent is *arithmetic*: no `Add`, no `Mul`, no
+`PartialOrd`. ONNX Runtime does the maths, and a half-precision numeric
+implementation here would be a second unverified surface that nothing in this
+crate needs. A caller who wants to compute in half precision converts to `f32`,
+computes there, and converts back — paying the rounding once per direction and
+seeing it at every call site, because the narrowing direction is a named
+constructor rather than a `From`.
+
+Two consequences worth knowing:
+
+* `PartialEq` on `F16`/`Bf16` compares **bit patterns, not IEEE values**. Two
+  NaNs with the same payload are equal and `+0.0` differs from `-0.0` — the right
+  comparison for a storage type and the wrong one for a number. Compare
+  `f32::from(a)` with `f32::from(b)` when IEEE semantics are wanted.
+* NaN **payloads are carried through conversion verbatim**, where ONNX Runtime's
+  own conversion collapses them to a canonical quiet NaN. IEEE 754-2019 §6.2.3
+  leaves this to the implementation; the divergence is recorded in full under
+  BL-019 and pinned by
+  `float16_tests::the_one_place_this_crate_deliberately_differs_from_half`.
 
 ### String tensors cannot be built through `Value`
 

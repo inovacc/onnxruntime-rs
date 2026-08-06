@@ -51,6 +51,19 @@ tracing = "0.1"
 ureq = { version = "3", optional = true }
 
 [dev-dependencies]
+# ORACLE ONLY -- deliberately NOT a normal dependency, and deliberately not in
+# the public API. `src/lib.rs` argues at length why `F16`/`Bf16` are local
+# newtypes rather than `half::f16`/`half::bf16`; that decision stands. What `half`
+# is here for is the one thing a local newtype cannot supply: an INDEPENDENT
+# implementation of the f32 <-> binary16/bfloat16 conversions to differential-test
+# this crate's own against, in `float16_tests::*_agrees_with_half_*`. A
+# hand-rolled conversion checked only by a hand-rolled test can be wrong in both
+# places at once.
+#
+# 2 -> resolves to 2.7.1, which is what is in the local registry cache; nothing
+# here depends on a version-specific behaviour beyond the IEEE rounding both
+# implementations claim.
+half = "2"
 # Decoders only, and only the two the fixtures actually need. `image`'s default
 # features pull the whole codec set -- including AVIF (`ravif` -> `rav1e`) and
 # OpenEXR (`exr` -> `pulp`), which between them are the only reason `paste`
