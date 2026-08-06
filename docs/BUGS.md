@@ -1,6 +1,6 @@
 # Bugs
 
-<!-- rev:007 (RFC 3339) 2026-08-06T21:02:30Z -->
+<!-- rev:008 (RFC 3339) 2026-08-06T22:21:12Z -->
 
 Known **defects** — behaviour that is wrong and should be fixed. Constraints
 accepted on purpose, or imposed by the platform, belong in `docs/ISSUES.md`.
@@ -289,9 +289,23 @@ in the *opposite* place. It is recorded here rather than as its own entry
 because this pass was scoped to three named items; it wants a variant-by-variant
 audit of the `#[error]` strings, which is a separate piece of work.
 
+**That nearby finding was fixed shortly afterwards, in `d6a0328`** (*fix(onnxruntime):
+CreateCpuMemoryInfo reported GetDimensions's message*). The variant now reads
+`#[error("Failed to create CPU memory information: {0}")]` (`error.rs:80-81`).
+Only the string was ever wrong — the variant, its one construction site
+(`MemoryInfo::new`) and every path to it were correct, so no behaviour changed.
+It is recorded here rather than as its own `BUG-` entry because it is the same
+defect class this bug is about, found by the same sweep, and a reader arriving at
+the paragraph above should not be left thinking it is still outstanding. The
+variant-by-variant audit of the remaining `#[error]` strings is still **not**
+done.
+
 Two corrections to this entry's own text, for the record: the blast-radius
 paragraph says "Nine call sites" and then lists ten (`session.rs` ×6 +
-`memory.rs` ×1 + `tensor/ort_tensor.rs` ×3). Ten is right.
+`memory.rs` ×1 + `tensor/ort_tensor.rs` ×3). Ten is right. Note that
+`tensor/ort_tensor.rs` no longer exists — `6099096` deleted it when `Value` took
+over string tensors (`docs/BACKLOG.md` BL-014) — so the ten-call-site count
+describes the tree as it stood when this was fixed, not as it stands now.
 
 ---
 

@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:014 (RFC 3339) 2026-08-06T22:06:00Z -->
+<!-- rev:015 (RFC 3339) 2026-08-06T22:21:12Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -214,10 +214,14 @@ it (see above).**
 
 ## ISS-005 — accepted limitations of the safe `onnxruntime` crate (Plan 2)
 
-**Status:** OPEN — accepted; each is a deliberate decision, recorded here so it
-is not re-litigated
+**Status:** OPEN — accepted; each remaining item is a deliberate decision,
+recorded here so it is not re-litigated. **Two of the entries below have been
+narrowed or closed by later work** — string tensors by BL-014 (`6099096`) and
+overridable initializers by BL-018 (`6365e76`) — which is what you would expect,
+since those two were the only ones described as missing capability rather than as
+a decision
 **Area:** `onnxruntime/` (the safe layer)
-**Recorded:** Plan 2 final review pass
+**Recorded:** Plan 2 final review pass; reconciled after `6099096` / `6365e76`
 
 ISS-001 to ISS-004 are all `onnxruntime-sys` limitations. Plan 2 rebuilt the
 safe crate and made its own set of decisions; those were argued in source
@@ -323,19 +327,46 @@ it) and can never be supplied to `Session::run_into` as a pre-allocated output
 buffer — not by a rule written for strings, but because its storage belongs to
 the runtime's allocator, which both restrictions already exclude.
 
-### Overridable initializers are unreachable
+**Bounding what the string support has been shown to do.** All of its coverage is
+**unit-level**, in `value.rs`: the round trip, the offset arithmetic
+`GetStringTensorContent` requires, rank-0 and multidimensional shapes, the
+interior-NUL refusal, and the `try_view` refusal — three mutations confirmed able
+to turn that suite red. **No string tensor has ever been fed to `Session::run`**:
+no test under `onnxruntime/tests/` references `from_strings` or `try_strings`,
+and no in-tree fixture takes a string input. So the crate is shown to build and
+read the runtime's string representation correctly; a model consuming one is
+untested here. That is a gap in evidence, not a known defect, and it is recorded
+in `docs/ROADMAP.md` §3 alongside the project's other unproven assertions.
 
-The crate never calls `SessionGetOverridableInitializerCount` (or its `Name` /
-`TypeInfo` siblings), so a model's optional, override-at-run-time initializers
-are neither listed by `Session::inputs` nor accepted by `Session::run`, which
-rejects any name it does not find there.
+### ~~Overridable initializers are unreachable~~ — **no longer true**
 
-Unlike the four above, **this one is a missing capability rather than a
-decision** — a model exporting a tunable simply cannot have it tuned through
-this API. It is tracked for implementation as `docs/BACKLOG.md` **BL-018**; it
-is listed here only because the user-visible symptom (`UnknownInputName` for a
-name the model really does declare) belongs in the limitations ledger a caller
-would read.
+**Closed by `6365e76` (`docs/BACKLOG.md` BL-018).** This section recorded that
+the crate never called `SessionGetOverridableInitializerCount` or its `Name` /
+`TypeInfo` siblings, so a model's optional, override-at-run-time initializers
+were neither listed by `Session::inputs` nor accepted by `Session::run`. It said
+so explicitly as *"a missing capability rather than a decision"*, which is why it
+was always going to leave this ledger rather than stay in it.
+
+It is kept, struck through, rather than deleted, so that a reader arriving from an
+older reference to ISS-005 lands on the closure instead of on a live-looking
+limitation.
+
+What is true now: `Session::overridable_initializers` lists them (separately from
+`Session::inputs`, because they are optional and required inputs are not), and
+`Session::run` accepts a name from **either** list while still demanding every
+required input. The one behavioural consequence a caller must know is a
+**breaking** one — `run` and `run_with_options` now report
+`OrtError::UnknownFeedName`, which carries both feedable lists, where they used
+to report `UnknownInputName`.
+
+**One real limitation survives from it, narrowed to `IoBinding`.**
+`IoBinding::bind_input` still accepts **declared inputs only**, and still reports
+`UnknownInputName` for anything else. Whether ONNX Runtime's `BindInput` would
+accept an overridable initializer was **not measured**, so the capability was not
+added on an assumption. The two entry points therefore differ in what they
+accept: `Session::run` takes either kind, `IoBinding::bind_input` takes inputs.
+That is stated at `bind_input`'s `# Errors` and at `UnknownInputName`'s own
+documentation.
 
 ---
 
@@ -429,14 +460,19 @@ measurement rather than on the headers. Neither decision is being revisited.
 What was missing is this paragraph: nothing said that the load-bearing evidence
 sits outside the gate that gets run.
 
-**Compounding factor.** `docs/BUGS.md` **BUG-004** records the *ignored suite
-itself* as flaky — `sequential_environment_creation` asserts an allocator
-coincidence and has been observed failing once — and BUG-004's own blast-radius
-note says the ignored suite "cannot be trusted as a gate signal until this is
-fixed". The one suite that carries this entry's evidence is the one suite with a
-known-flaky member. A red `-- --ignored` run therefore has to be read test by
-test: check whether `an_in_place_kv_cache_through_one_binding` passed, rather
-than reading the suite's exit code.
+**A compounding factor that has since been removed.** `docs/BUGS.md` **BUG-004**
+recorded the *ignored suite itself* as flaky — `sequential_environment_creation`
+asserted an allocator coincidence, and measurement later put it at 13 failures in
+50 runs — so the one suite carrying this entry's evidence was also the one suite
+with a known-flaky member, and a red run had to be read test by test rather than
+by exit code. **BUG-004 is resolved** (`4f9e480`): the assertion was deleted, not
+repaired, because no arrangement of that test can assert address inequality and
+be right, and 200 consecutive runs passed afterwards. The `-- --ignored` suite's
+exit code is now worth reading.
+
+What has **not** changed is the first half of this note: the evidence for this
+entry's closure still lives outside the five gates, so a green five-gate run
+still says nothing about it. Running the sixth command is still required.
 
 The three conditions T2-00 attached to that result still bound it and must not be
 dropped when it is quoted: the graph has to declare the input and the output at

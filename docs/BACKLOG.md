@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:013 (RFC 3339) 2026-08-06T22:15:00Z -->
+<!-- rev:014 (RFC 3339) 2026-08-06T22:21:12Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -93,7 +93,8 @@ consumer so far is its own test suite.
 
 ### BL-004 — `rust-version = "1.85"` is declared but never exercised
 
-**Status:** RESOLVED — the declared floor was exercised and holds
+**Status:** RESOLVED in `e31230d` (*docs: resolve BL-004, MSRV 1.85 floor
+exercised and holds*) — the declared floor was exercised and holds
 **Area:** `Cargo.toml:19` (`[workspace.package]`)
 **Found:** Task 5 self-review
 **Closed:** the command below, run against a clean build
@@ -124,6 +125,12 @@ pre-existing dead-code warnings already present on `main`
 diagnostic. `rust-toolchain.toml` (1.96.0) is unchanged; it stays the pinned
 development/test toolchain, and 1.85 is confirmed as a real, exercised floor
 rather than an asserted one.
+
+That warning list is a **point-in-time record of what that command printed**, at
+`e31230d`. The third of the three no longer exists: `tensor/ort_tensor.rs` was
+deleted later the same day by BL-014 (`6099096`). The measurement is not
+re-stated here, because re-running it is one command and quoting a number that
+was not measured would be worse than a dated one.
 
 ---
 
@@ -387,7 +394,9 @@ inside a library is a maintenance liability that has already failed once.
 
 ### BL-017 — a missing `Content-Length` panics the downloader
 
-**Status:** RESOLVED — returns `OrtDownloadError::ContentLengthError` instead of panicking
+**Status:** RESOLVED in `b991c20` (*fix(download): return an error instead of
+panicking on a missing Content-Length*) — returns
+`OrtDownloadError::ContentLengthError` instead of panicking
 **Area:** `onnxruntime/src/download.rs`, `onnxruntime/tests/integration_tests.rs`
 **Found:** Plan 2 Task 7
 **Closed:** header parsing extracted to `parse_content_length` and unit-tested; see below

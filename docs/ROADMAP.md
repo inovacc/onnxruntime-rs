@@ -1,14 +1,24 @@
 # Roadmap
 
-<!-- rev:001 (RFC 3339) 2026-08-06T20:37:47Z -->
+<!-- rev:002 (RFC 3339) 2026-08-06T22:21:12Z -->
 
 Where this project is, what it deliberately does not do, what is asserted rather
 than proven, and what comes next.
 
-**As of `v0.1.0` (`5691668`, *release: 0.1.0*).** Counts quoted from
-[`docs/BACKLOG.md`](BACKLOG.md), [`docs/BUGS.md`](BUGS.md) and
-[`docs/ISSUES.md`](ISSUES.md) are the state at that tag; those three ledgers move
-independently of this file, and they are the authority — not this summary.
+**As of `b7fd7db`, which is nine work items past the `v0.1.0` tag (`5691668`).**
+This document was first written at that tag and has been reconciled forward since;
+where it says "shipped", read "landed on `main` and passes its gates" — never
+"verified correct". Counts quoted from [`docs/BACKLOG.md`](BACKLOG.md),
+[`docs/BUGS.md`](BUGS.md) and [`docs/ISSUES.md`](ISSUES.md) are the state at
+`b7fd7db`; those three ledgers move independently of this file, and they are the
+authority — not this summary.
+
+**Two breaking changes have landed since the tag**, so the next release is
+`0.2.0` rather than a patch: `Session::run` now reports `UnknownFeedName` instead
+of `UnknownInputName` (`6365e76`), and `OrtTensor` and its `pub` surface were
+removed (`6099096`). Both are recorded in [`CHANGELOG.md`](../CHANGELOG.md) under
+*Unreleased*. No version has been bumped and no tag created — that is the owner's
+call.
 
 ## How to read this document
 
@@ -122,16 +132,46 @@ instrument, and it is the exception rather than the rule in this repository.
 Second, **the load-bearing evidence for the `IoBinding` aliasing closure and for
 all four T2-00 contract answers sits behind `#[ignore]`**, so the five gates in
 [`README.md`](../README.md) do not execute it. `cargo test --workspace --
---ignored` is required, and its result has to be read test by test because the
-ignored suite has a known-flaky member ([`docs/BUGS.md`](BUGS.md) **BUG-004**).
+--ignored` is required. At the tag its result also had to be read test by test,
+because the ignored suite had a known-flaky member; that member
+(`sequential_environment_creation`) was fixed in `4f9e480` and
+[`docs/BUGS.md`](BUGS.md) **BUG-004** is resolved, so the suite's exit code is
+now worth reading. The `#[ignore]`s themselves are unchanged and deliberate.
 
-### Ledger state at `v0.1.0`
+### After the `v0.1.0` tag — nine items, no fourth plan
+
+Nine further work items landed on `main` after the tag. They are not a fourth
+plan — they are the backlog and bug ledgers being worked down. The table also
+lists this document, which landed among them:
+
+| What | Commit |
+|---|---|
+| This roadmap | `c7f043b` |
+| **BL-004** — the MSRV floor 1.85 exercised for the first time, and it holds | `e31230d` |
+| **BL-017** — a missing `Content-Length` returns an error instead of panicking | `b991c20` |
+| **BUG-004** — the flaky environment test asserts the lifecycle, not an allocator coincidence | `4f9e480`, `6e54cf1` |
+| **BUG-003** — `assert_not_null_pointer` reported the inverse of what happened | `be5c681`, `e67313a` |
+| **BL-013** — the unconstructible `NonMatchingDimensions` errors deleted | `2283dff`, `648dd15` |
+| `CreateCpuMemoryInfo` reported `GetDimensions`'s message | `d6a0328` |
+| **BL-020** — `SynchronizeBoundInputs` / `SynchronizeBoundOutputs` wrapped | `b5a5ec3` |
+| **BL-018** — overridable initializers exposed, so optional inputs can be fed | `6365e76`, `fa1c43d` |
+| **BL-014** — string tensors through `Value`; `OrtTensor` retired; **BL-023** filed | `6099096`, `b7fd7db` |
+
+Two of those are breaking (`6365e76`, `6099096`), which is what makes the next
+release `0.2.0`. Two add capability a caller could not otherwise reach
+(overridable initializers, string tensors) and are covered in §3 below for what
+they do **not** prove.
+
+The default gate at `b7fd7db` reports **211 passed / 12 ignored**, exit 0 (was
+205 / 12 before `6099096`). That is a fact about a machine check and nothing more.
+
+### Ledger state at `b7fd7db`
 
 | Ledger | State |
 |---|---|
-| [`docs/BACKLOG.md`](BACKLOG.md) | 12 OPEN, 8 ACCEPTED, BL-005 resolved, BL-019 closed in Plan 3 |
-| [`docs/BUGS.md`](BUGS.md) | 2 OPEN (BUG-003, BUG-004), 2 resolved |
-| [`docs/ISSUES.md`](ISSUES.md) | 6 accepted limitations (ISS-002 … ISS-007); ISS-001 retired |
+| [`docs/BACKLOG.md`](BACKLOG.md) | 23 entries: **7 OPEN** (BL-001, -002, -003, -015, -016, -022, -023), **8 ACCEPTED** (BL-006 … BL-012, BL-021), **8 closed** (BL-004, -005, -013, -014, -017, -018, -019, -020) |
+| [`docs/BUGS.md`](BUGS.md) | **0 OPEN** — all four resolved (BUG-001, -002, -003, -004) |
+| [`docs/ISSUES.md`](ISSUES.md) | 6 accepted limitations (ISS-002 … ISS-007); ISS-001 retired. ISS-005 narrowed twice by the work above |
 
 ---
 
@@ -157,14 +197,21 @@ Off by default and left untouched. Every ONNX Model Zoo URL probed for this crat
 returns **404** — the zoo reorganised and the hard-coded table did not follow
 ([`docs/BACKLOG.md`](BACKLOG.md) **BL-016**). Its integration tests are behind
 `required-features`, so they never run in the default gates and could not pass if
-they did. A related defect lives inside the same feature: a response without
-`Content-Length` panics a function whose signature is `Result<PathBuf>`
-(**BL-017**). Both are deferred together, because the right fix is probably to
-delete the URL table rather than to re-derive it.
+they did.
+
+A related defect lived inside the same feature: a response without
+`Content-Length` panicked a function whose signature is `Result<PathBuf>`. That
+one was **fixed** rather than deferred with the rest (`b991c20`, **BL-017**) —
+it now returns `OrtDownloadError::ContentLengthError` — because a library that
+kills the calling process is a different problem from a library that cannot reach
+its data. Its four unit tests are behind the same feature flag, so they do not run
+in the default gate either. The URL table itself stays deferred, because the right
+fix is probably to delete it rather than to re-derive it.
 
 ### Device memory and `BindOutputToDevice`
 
-`IoBinding` wraps ten of the twelve `OrtIoBinding` members. `BindOutputToDevice`
+`IoBinding` wraps **all twelve** `OrtIoBinding` members since `b5a5ec3` closed
+BL-020 (it wrapped ten at the `v0.1.0` tag). `BindOutputToDevice`
 is bound in `-sys` (`bindings.rs:2523`) and reachable from the safe layer, but
 device memory is not usable end to end, because
 `SessionBuilder::with_allocator` and `with_memory_type` are **silent no-ops**:
@@ -238,6 +285,33 @@ firing.** It is reasoned from upstream `IOBinding.cc`, not measured, because no
 CPU-only configuration can produce the device-copy failure that triggers it
 ([`docs/BACKLOG.md`](BACKLOG.md) **BL-021**).
 
+**`synchronize_inputs` / `synchronize_outputs` are wired, not demonstrated.**
+They wrap `SynchronizeBoundInputs` / `SynchronizeBoundOutputs` (`b5a5ec3`), and
+on the CPU execution provider — **the only one this crate can reach** — both are
+no-ops: `SyncProviders` collects only providers `!= kCpuExecutionProvider`
+(`IOBinding.cc:55`), so on a CPU-only graph the provider set is empty, the
+`Sync()` loop never runs, and `Status::OK()` comes back having called nothing.
+What
+`the_synchronisation_barriers_are_wired_up_and_change_nothing_on_cpu` shows is
+that the vtable slot is reachable, the binding pointer is accepted, the status is
+routed rather than dropped, and the numbers around a run are bit-identical with
+and without the calls. It shows **nothing whatsoever about synchronisation**.
+Off-CPU behaviour is unverified by this crate, and `Ok(())` from either method is
+not evidence that a device was synchronised. Both method docs say so at the
+declaration.
+
+**No string tensor has ever been run through a model.** `Value::from_strings` and
+`Value::try_strings` (`6099096`) are covered by unit tests in `value.rs` only —
+a round trip carrying non-ASCII, empty and multi-byte elements, the offset
+arithmetic `GetStringTensorContent` requires, rank-0 and multidimensional shapes,
+the interior-NUL refusal, and that `try_view::<T>()` still refuses
+`ElementType::String` for every `T`. Three mutations were confirmed to turn that
+suite red. What none of it does is feed a string tensor to `Session::run`: no
+integration test under `onnxruntime/tests/` references either method, and no
+fixture in-tree takes a string input. So what is shown is that the crate can
+build and read the runtime's string representation correctly — not that a model
+consuming one works end to end.
+
 ---
 
 ## 4. Next
@@ -250,10 +324,19 @@ orders them, it does not restate them.
 
 | Item | What a caller cannot do today |
 |---|---|
-| **BL-018** — overridable initializers | Feed a model's optional, override-at-run-time initializers at all. `Session::inputs` never lists them (the `SessionGetOverridableInitializer*` triple is never called) and `Session::run` rejects any name not in that list. A model exporting a tunable cannot have it tuned. The user-visible symptom is recorded as [`docs/ISSUES.md`](ISSUES.md) **ISS-005**. |
-| **BL-014** — string tensors through `Value` | Build a string tensor through the modern API. `Value::from_array` rejects `ElementType::String`; the only path that can build one is the transitional `OrtTensor`, which `Session::run` no longer uses. Closing this is also what allows `OrtTensor` to be deleted. |
 | **BL-022** — owned values out of `BoundOutputs` | Move an `IoBinding` output forward into the next decode step without copying — which plain `Session::run` already allows. **Do not take the obvious fix.** `into_values()` is sound for runtime-allocated outputs and a use-after-free for outputs bound into a caller-supplied buffer, and the type does not currently distinguish them. BL-022 carries the full reasoning; read it before touching this. |
-| **BL-020** — `SynchronizeBoundInputs` / `SynchronizeBoundOutputs` | Nothing, today: on the CPU EP both are no-ops. This is an execution-provider prerequisite, not a Tier 2 gap — see §5. |
+
+That table had four rows at the `v0.1.0` tag. Three have closed:
+
+* **BL-018** — overridable initializers, `6365e76`. `Session::overridable_initializers`
+  lists them and `Session::run` accepts a name from either feedable list. Breaking:
+  `UnknownFeedName` replaced `UnknownInputName` on the `run` path.
+* **BL-014** — string tensors through `Value`, `6099096`. `Value::from_strings` /
+  `Value::try_strings`; `OrtTensor` deleted with it. Breaking. See §3 for the
+  bound on what that coverage proves.
+* **BL-020** — the two synchronisation barriers, `b5a5ec3`. Wrapped, and still a
+  no-op on the only EP this crate can reach — the deferral's own objection was
+  carried into the method documentation rather than answered. See §3 and §5.
 
 Beyond the backlog, the design's **Tier 3** is still open: `RunAsync`,
 `CreateLoraAdapter`, and the ten model-metadata functions. Cancellation, the
@@ -263,14 +346,19 @@ fourth Tier 3 item, landed early in Plan 3 (`808999d`).
 
 | Item | Cost |
 |---|---|
-| **BUG-003** — `assert_not_null_pointer` reports `PointerShouldBeNull` | One word. Message only; nine call sites read backwards today. |
-| **BUG-004** — `sequential_environment_creation` is flaky | Assert the property the test is about instead of betting against allocator reuse. Blocks trusting the `--ignored` suite by exit code, which §1 shows is load-bearing. |
-| **BL-013** — `NonMatchingDimensions` has no producer | Delete the variant and its enum, or give it one. |
-| **BL-004** — `rust-version = "1.85"` never exercised | One command (`cargo +1.85 check --workspace`) settles it. Under `resolver = "3"` a wrong floor steers dependency resolution, so it is not cosmetic. |
-| **BL-015** — the `ndarray` 0.17 versioning story | Decide before any release: bump to signal the break, or document the required `ndarray` version. |
+| **BL-023** — `TypeToTensorElementDataType` outlived its only consumer | `OrtTensor` was the one thing that used it, and BL-014 deleted that. It is `pub` and carries no `#[allow(dead_code)]`, so nothing warns. Deleting it is a second public-API break and wants its own decision. |
+| **BL-015** — the `ndarray` 0.17 versioning story | Decide before any release: bump to signal the break, or document the required `ndarray` version. Note the release in question is now `0.2.0`, which the two breaking changes above already force. |
 | **BL-003** — `eprintln!` from library code | Needs a logging-facade decision, which is why it was deferred rather than patched. |
 | **BL-001** — the loader keeps the *last* error, not the most specific | Unreachable today; becomes reachable the moment §4.2's additional resolution sources land. |
 | **BL-002** — `PathSource::Requested` has no test seam | Belongs with the POSIX work (§2), where it becomes the normal case. |
+
+Four hygiene rows closed after the tag: **BUG-003** (`be5c681` — and the variant
+`PointerShouldBeNull` went with the fix, having no producer left), **BUG-004**
+(`4f9e480` — 13 failures in 50 runs before, 200/200 after), **BL-013**
+(`2283dff` — deleted, not given a producer), and **BL-004** (`e31230d` — the 1.85
+floor compiled the full dependency graph clean). A fifth defect found in the same
+sweep and not on this list, `CreateCpuMemoryInfo` carrying `GetDimensions`'s
+message, was fixed in `d6a0328`.
 
 ---
 
@@ -366,13 +454,19 @@ registration API do not have that problem.
    no-ops** (§2 above; Plan 3 decision **D4**; [`docs/BACKLOG.md`](BACKLOG.md)
    BL-006 area). A caller cannot place a tensor on a device through an API that
    accepts the request and discards it.
-2. **`SynchronizeBoundInputs` / `SynchronizeBoundOutputs` need wrapping**
-   ([`docs/BACKLOG.md`](BACKLOG.md) **BL-020**, being addressed separately). ORT
-   documents them as necessary "for some providers, such as cuda, in case the
-   system that allocated bound memory operated on a different stream". On CPU
-   both are no-ops, which is exactly why they were deferred — and exactly why
-   they must land before any non-CPU work, since only then can "did the barrier
-   do anything?" be answered rather than asserted.
+2. **`SynchronizeBoundInputs` / `SynchronizeBoundOutputs` — wrapped, and that is
+   the smaller half.** ([`docs/BACKLOG.md`](BACKLOG.md) **BL-020**, closed in
+   `b5a5ec3`.) ORT documents them as necessary "for some providers, such as cuda,
+   in case the system that allocated bound memory operated on a different
+   stream". The safe API now exists — `IoBinding::synchronize_inputs` /
+   `synchronize_outputs`, each routing its status into a dedicated error — so
+   this prerequisite no longer blocks a Plan 4 brief.
+
+   What has **not** happened, and cannot happen on CPU, is any demonstration that
+   the barriers do the thing their names describe: on CPU both are no-ops, so the
+   question "did the barrier do anything?" is still unanswerable here (§3). The
+   first non-CPU EP is where that gets answered, and it should be answered
+   deliberately rather than assumed from the fact that the calls return `Ok`.
 
 ### The decision that must be made first
 

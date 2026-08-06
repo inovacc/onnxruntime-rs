@@ -7,6 +7,84 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+**The next release is `0.2.0`, not a patch.** Two breaking changes have landed
+since `v0.1.0` and are listed first. No version has been bumped and no tag has
+been created — `Cargo.toml` still reads `0.1.0` in both crates, and choosing when
+to release is the project owner's call, not this file's.
+
+### Changed — BREAKING
+
+- **`Session::run` reports `UnknownFeedName`, not `UnknownInputName`,** for a fed
+  name the model does not declare (`6365e76`). The new variant carries **both**
+  feedable lists — `inputs` *and* `overridable_initializers` — because both are
+  legitimate targets of a feed and naming only one would send a caller looking in
+  the wrong place. `UnknownInputName` is **not** removed and **not**
+  unconstructible: `IoBinding::bind_input` still raises it, where the declared
+  input list genuinely is the whole set of acceptable names. A caller matching on
+  `UnknownInputName` around `run` must add an arm.
+- **`OrtTensor` and the `tensor::ort_tensor` module are removed** (`6099096`).
+  The type survived only because it was the one path that could build a string
+  tensor; `Value::from_strings` / `Value::try_strings` now cover that, so its
+  purpose ended and it went with it. `OrtError` gained four variants
+  (`GetStringTensorDataLength`, `GetStringTensorContent`, `StringTensorOffsets`,
+  `StringTensorNotUtf8`) and lost `NonMatchingDimensions` — with the whole
+  `NonMatchingDimensionsError` enum (`2283dff`) — and `PointerShouldBeNull`
+  (`be5c681`), each of which had no producer left. `OrtError` is
+  `#[non_exhaustive]`, so a caller matching on it already carries a wildcard arm.
+
+### Added
+
+- **Overridable initializers can be fed** (`6365e76`). `Session::overridable_initializers`
+  lists the initializers a model declares as override-at-run-time (the
+  `SessionGetOverridableInitializer*` triple, which this crate never called), and
+  `Session::run` accepts a name from either list while still demanding every
+  *required* input. A model exporting a tunable can now have it tuned. New errors:
+  `DuplicateInitializerOverride`, `InitializerShapeMismatch`.
+- **String tensors through `Value`** (`6099096`). `Value::from_strings(&[S], shape)`
+  builds one (`CreateTensorAsOrtValue` + `FillStringTensor`); `Value::try_strings()`
+  reads one back as owned `Vec<String>` (`GetStringTensorDataLength` +
+  `GetStringTensorContent`). `try_view::<T>()` still refuses `ElementType::String`
+  for every `T` — a string tensor's storage is an array of C++ `std::string`, which
+  has no sound Rust view — so the read copies, which is what the C API itself
+  offers. **All coverage is unit-level: no string tensor has ever been run through
+  a model.**
+- **`IoBinding::synchronize_inputs` / `synchronize_outputs`** (`b5a5ec3`), wrapping
+  the last two of the twelve `OrtIoBinding` members. **Both are no-ops on the CPU
+  execution provider, which is the only one this crate can reach.** The tests show
+  the vtable slot is reached and the status is routed into
+  `OrtError::SynchronizeBoundInputs` / `SynchronizeBoundOutputs` rather than
+  dropped; they show *nothing* about synchronisation, and off-CPU behaviour is
+  unverified by this crate. `Ok(())` here is not evidence that any device was
+  synchronised.
+
+### Fixed
+
+- `assert_not_null_pointer` reported `PointerShouldBeNull` — the inverse of the
+  condition it checks — so a null `OrtSession` was reported as "Session pointer
+  should be null" (`be5c681`, `docs/BUGS.md` BUG-003). Message only; ten call
+  sites read backwards.
+- `OrtError::CreateCpuMemoryInfo` carried `GetDimensions`'s message, so a failed
+  `CreateCpuMemoryInfo` reported a shape problem (`d6a0328`). Message only.
+- The `model-fetching` downloader returned `OrtDownloadError::ContentLengthError`
+  instead of panicking when a response carries no parseable `Content-Length`
+  (`b991c20`, `docs/BACKLOG.md` BL-017) — a chunked response used to take down the
+  calling process from a function whose signature is `Result<PathBuf>`. The
+  feature remains off by default and unexercisable end to end (BL-016).
+- `sequential_environment_creation` asserted that two `OrtEnv` allocations differ,
+  which is a bet against the allocator reusing a block it just freed; it failed
+  13 times in 50 runs. It now asserts the environment lifecycle the test is named
+  for, and passed 200/200 after the fix (`4f9e480`, BUG-004). The test is still
+  `#[ignore]`d.
+
+### Verified
+
+- The declared MSRV floor `rust-version = "1.85"` was exercised for the first
+  time — `cargo +1.85.0 check --workspace --all-targets` exited 0 against a
+  cleaned build tree (`e31230d`, BL-004). Under `resolver = "3"` the floor steers
+  dependency resolution, so it was not cosmetic.
+
+## [0.1.0] - 2026-08-06
+
 Target ONNX Runtime is now **1.28** (was 1.8.1), the `-sys` crate loads the
 runtime at *run time* instead of linking it, and the safe `onnxruntime` crate was
 rebuilt on top of that foundation. The public API changed in ways that will not
@@ -56,6 +134,26 @@ compile against the previous release; the breaking items are listed first.
   `TensorElement` cannot be implemented safely.
 - Rank-0 (scalar) model inputs and outputs are supported. They previously failed
   the whole session at `with_model_from_file`.
+
+Tier 2 (LLM decoding) shipped in the same release and was not recorded here at
+the time. The per-task record with commits is `docs/ROADMAP.md` §1, Plan 3; the
+user-visible surface it added is:
+
+- `F16` and `Bf16`, `#[repr(transparent)]` newtypes over `u16`, with exact
+  widening to `f32` (`impl From`) and `from_f32_round_ties_to_even` narrowing (a
+  named constructor, because it loses information). No arithmetic and no
+  `PartialOrd` — `PartialEq` compares bit patterns, not IEEE values.
+- `RunOptions` and `Session::run_with_options`, including cancellation of an
+  in-flight run from another thread through `TerminateHandle`.
+- `Value::from_vec` (moves a `Vec` in without copying) and `Value::try_view_mut`.
+- `Session::run_into` and `OutputSlots`: run into caller-owned output buffers,
+  with per-slot ownership so a failed run still releases what the runtime wrote.
+- `IoBinding` and `BoundOutputs`, wrapping ten of the twelve `OrtIoBinding`
+  members, including a genuine aliased in-place KV cache through
+  `bind_input_output` on a `past_present_share_buffer` graph. That aliasing
+  result was measured on the **CPU** execution provider only and is nowhere
+  sanctioned by the C API — see `docs/ISSUES.md` ISS-006 for the three conditions
+  that bound it.
 
 ### Fixed
 
@@ -158,7 +256,8 @@ compile against the previous release; the breaking items are listed first.
 
 - Initial working version
 
-[Unreleased]: https://github.com/nbigaouette/onnxruntime-rs/compare/v0.0.12...HEAD
+[Unreleased]: https://github.com/inovacc/onnxruntime-rs/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/inovacc/onnxruntime-rs/compare/v0.0.14...v0.1.0
 [0.0.12]: https://github.com/nbigaouette/onnxruntime-rs/compare/v0.0.11...v0.0.12
 [0.0.11]: https://github.com/nbigaouette/onnxruntime-rs/compare/v0.0.10...v0.0.11
 [0.0.10]: https://github.com/nbigaouette/onnxruntime-rs/compare/v0.0.9...v0.0.10

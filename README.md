@@ -1,6 +1,6 @@
 # onnxruntime-rs
 
-<!-- rev:009 (RFC 3339) 2026-08-06T20:37:47Z -->
+<!-- rev:010 (RFC 3339) 2026-08-06T22:21:12Z -->
 
 Rust bindings to [Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime)
 C API, targeting **ONNX Runtime 1.28.0**.
@@ -189,7 +189,22 @@ failure says which file.
 ### `onnxruntime`
 
 - unit tests in `src/` — element-type totality, `Value` ownership and the
-  `try_view` type gate, environment and memory-info lifecycles.
+  `try_view` type gate, environment and memory-info lifecycles, and **string
+  tensors** (`Value::from_strings` / `Value::try_strings`: round trip including
+  non-ASCII, empty and multi-byte elements, the offset arithmetic
+  `GetStringTensorContent` requires, and that `try_view::<T>()` still refuses
+  `ElementType::String` for every `T`). String coverage is **unit-level only** —
+  no string tensor is run through a model anywhere in this repository.
+- `tests/overridable_initializers.rs` — a model's optional, override-at-run-time
+  initializers are listed by `Session::overridable_initializers` and accepted by
+  `Session::run`. The test that decides it runs the same graph twice and requires
+  the results to *differ*: default `add_output = 11.0`, overridden `= 110.0`,
+  with an untouched control output at `7.0` both times.
+- `tests/io_binding.rs` — `IoBinding` over all twelve `OrtIoBinding` members,
+  including the two synchronisation barriers. **Those two are no-ops on the CPU
+  execution provider, the only one this crate can reach**, so their test shows the
+  call is wired and the status routed, and shows nothing at all about
+  synchronisation (`docs/ROADMAP.md` §3).
 - `tests/ui.rs` — **compile-fail** fixtures. Some of the defects fixed here were
   defects of what the API *permitted*; no runtime assertion can prove a
   construction is no longer expressible, only a failed compile can.
@@ -280,12 +295,14 @@ need it (`onnxruntime/tests/data/README.md`). That is the right call; the point
 is that the evidence lives *outside* the five gates, so a green five is not a
 green Tier 2.
 
-Read this run test by test, not by its exit code:
-`docs/BUGS.md` **BUG-004** records the ignored suite as **flaky** —
-`sequential_environment_creation` asserts that two `OrtEnv` allocations differ,
-which is a bet against the allocator reusing a block it just freed, and it has
-been observed failing. A red run here may be that test and nothing else. Check
-which test failed before treating it as a regression.
+This run's exit code is worth reading again. It was not, until recently:
+`docs/BUGS.md` **BUG-004** recorded the ignored suite as **flaky**, because
+`sequential_environment_creation` asserted that two `OrtEnv` allocations differ —
+a bet against the allocator reusing a block it had just freed, which failed 13
+times in 50 runs. That assertion was deleted and replaced with the environment
+lifecycle the test is named for (`4f9e480`); BUG-004 is resolved and the test
+passed 200 consecutive runs afterwards. A red `-- --ignored` run is therefore
+worth investigating rather than re-running.
 
 Two things to read accurately, not just the exit codes:
 
