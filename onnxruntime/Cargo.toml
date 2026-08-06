@@ -51,7 +51,17 @@ tracing = "0.1"
 ureq = { version = "3", optional = true }
 
 [dev-dependencies]
-image = "0.25"
+# Decoders only, and only the two the fixtures actually need. `image`'s default
+# features pull the whole codec set -- including AVIF (`ravif` -> `rav1e`) and
+# OpenEXR (`exr` -> `pulp`), which between them are the only reason `paste`
+# 1.0.15 (RUSTSEC-2024-0436, *unmaintained*) was in this workspace's graph at
+# all. That entire stack was built on every `cargo test --workspace`, to serve
+# `tests/integration_tests.rs`, which is `required-features = ["model-fetching"]`
+# and cannot pass because every model-zoo URL 404s (docs/BACKLOG.md BL-016).
+#
+# The only fixtures ever decoded are `tests/data/mushroom.png` and
+# `tests/data/mnist_5.jpg`.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Renamed upstream: test-env-log 0.2.8 deprecated the `test` macro with
 # "test-env-log has been renamed to test-log; use it instead".
 test-log = { version = "0.2.21", default-features = false, features = ["trace"] }
