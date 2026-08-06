@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:012 (RFC 3339) 2026-08-06T17:06:44Z -->
+<!-- rev:013 (RFC 3339) 2026-08-06T18:07:18Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -391,6 +391,37 @@ address is re-checked every step. It is `#[ignore]`d only because the fixture
 lives in the `third_party/` submodule, which the default `cargo test` must not
 need.
 
+#### The evidence for that closure is `#[ignore]`d, and the default gate does not run it
+
+`an_in_place_kv_cache_through_one_binding` is the **sole** test behind every
+sentence above — the in-place write, the `256 -> 192 -> 128 -> 64` count, the
+stable buffer address, and therefore the claim that the aliasing half of this
+entry is closed at all. It carries a `#[ignore]` attribute, so
+`cargo test --workspace` — the second of the five gates in `README.md` — **does
+not execute it**. A green five-gate run says nothing whatsoever about this
+closure.
+
+Running it is a separate, required command:
+
+```powershell
+cargo test --workspace -- --ignored
+```
+
+The `#[ignore]` is the right call (the default suite must not need the
+`third_party/onnxruntime` submodule), and so is resting the closure on a real
+measurement rather than on the headers. Neither decision is being revisited.
+What was missing is this paragraph: nothing said that the load-bearing evidence
+sits outside the gate that gets run.
+
+**Compounding factor.** `docs/BUGS.md` **BUG-004** records the *ignored suite
+itself* as flaky — `sequential_environment_creation` asserts an allocator
+coincidence and has been observed failing once — and BUG-004's own blast-radius
+note says the ignored suite "cannot be trusted as a gate signal until this is
+fixed". The one suite that carries this entry's evidence is the one suite with a
+known-flaky member. A red `-- --ignored` run therefore has to be read test by
+test: check whether `an_in_place_kv_cache_through_one_binding` passed, rather
+than reading the suite's exit code.
+
 The three conditions T2-00 attached to that result still bound it and must not be
 dropped when it is quoted: the graph has to declare the input and the output at
 the **same** shape (a plain growing cache does not qualify), it was measured on
@@ -407,3 +438,60 @@ concrete dimensions and element type *before* the run (`OutputShapeMismatch`,
 `OutputTypeMismatch`), and a dynamic-dimension mismatch is reported by the
 runtime mid-run as `OrtError::Run`. Both are covered by
 `tests/preallocated_outputs.rs`.
+
+Since the Plan 3 final review, `IoBinding::bind_output` and
+`IoBinding::bind_input_output` apply **the same** check, through the same
+function (`session::check_preallocated_output`), at bind time rather than at run
+time. What is checked is the model's *declaration*, which is fixed when the
+graph file is loaded, so bind time is as valid a moment for it as run time is.
+A dynamic dimension is still left to the runtime on both paths.
+
+---
+
+## ISS-007 — build output is redirected per machine, never through the repository
+
+**Status:** OPEN — accepted; the repository deliberately carries no `target-dir`
+**Area:** `.cargo/config.toml`
+**Recorded:** Plan 3 final review (finding C1)
+
+### What was rejected, and why it is worth writing down
+
+Commit `c8de72e` added a tracked, absolute, machine-specific target directory:
+
+```toml
+[build]
+target-dir = "C:/temp/onnx/target"
+```
+
+Its own comment already conceded the machine-specificity and called the effect
+on another machine "surprising rather than broken". That understated it, and the
+part it missed is the reusable lesson:
+
+**On Linux and macOS, `C:/temp/onnx/target` is not an absolute path — it is a
+relative one.** There is no drive-letter concept in a POSIX path, so `C:` is an
+ordinary directory name. Cargo therefore resolves it against the workspace root
+and creates a directory literally called `C:` **inside the checkout**, holding
+the whole build tree. No entry in `.gitignore` covers it: the file ignores
+`/target/`, `target/` and a handful of named paths, none of which match `C:`. A
+contributor on either of those platforms would get an untracked multi-gigabyte
+directory offered up by `git status` and, if they were not paying attention,
+committable.
+
+The same reasoning applies to any absolute path in a tracked `.cargo/config.toml`
+— a Windows-shaped one silently degrades to a relative path off-Windows, and a
+POSIX-shaped one (`/var/tmp/...`) does the reverse on Windows by resolving
+against the current drive.
+
+### What to do instead
+
+Redirect build output where it stays personal:
+
+* `CARGO_TARGET_DIR` in the shell environment, or
+* `[build] target-dir` in the **user-level** `~/.cargo/config.toml`
+  (`%USERPROFILE%\.cargo\config.toml` on Windows).
+
+Both are outside version control. Note the trade the user-level file makes: it
+applies to *every* cargo invocation that user makes, in every project, which is
+a wider footprint than the per-repository setting it replaces. A repository that
+really does need its own target directory can still set one — it just has to be
+a **relative** path, which means the same thing on every platform.

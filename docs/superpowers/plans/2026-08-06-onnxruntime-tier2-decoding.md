@@ -38,6 +38,27 @@ Four contract questions are unresolved, and three of them gate later tasks. Answ
 
 **ANSWERED — all four MEASURED against the shipped DLL** (commits `811071f`, `7805b96`; probes in `onnxruntime/tests/contract_probes.rs`, all `#[ignore]`d).
 
+> **All four answers below are carried by `#[ignore]`d tests, and the default gate does not run them.**
+>
+> Every probe in `onnxruntime/tests/contract_probes.rs` is `#[ignore]`d, so `cargo test --workspace` — gate 2 of the five in `README.md` — executes **none** of them. A green five-gate run is not evidence for any of Q1–Q4. The command that is:
+>
+> ```powershell
+> cargo test --workspace -- --ignored
+> ```
+>
+> Specifically, what rests on an `#[ignore]`d test rather than on the default suite:
+>
+> | Claim | Carried by |
+> |---|---|
+> | Q1 — exact-shape output reuse holds and is strictly exact (two rejection sites) | `contract_probes.rs`, `#[ignore]`d |
+> | Q2 — a failing `Run` leaves the caller's `OrtValue` alone, zero `Free` calls | `contract_probes.rs`, `#[ignore]`d — **T2-04's whole design rests on this** |
+> | Q3 — aliasing works; genuine in-place KV cache on a share-buffer graph | `contract_probes.rs` (probe) and `tests/io_binding.rs::an_in_place_kv_cache_through_one_binding` (the shipped-API form, and the sole evidence for `ISS-006`'s aliasing closure), both `#[ignore]`d |
+> | Q4 — the fixture's ceiling is 8 decode steps | `contract_probes.rs`, `#[ignore]`d; the *shipped* form of this one, `tests/decode.rs::eight_steps_is_this_fixtures_ceiling`, is **not** ignored and does run in the default gate |
+>
+> The `#[ignore]`s are correct — these probes need the `third_party/onnxruntime` submodule, and `tests/data/README.md` establishes that the default `cargo test` must never need it. Six later tasks were nonetheless *designed around* these four answers, so the answers are load-bearing while sitting outside the gate that gets run. Hence the extra required step in `README.md`'s gates section.
+>
+> **Compounding factor:** `docs/BUGS.md` **BUG-004** records the ignored suite itself as flaky (`sequential_environment_creation` asserts an allocator coincidence), and says in as many words that the ignored suite "cannot be trusted as a gate signal until this is fixed". The suite carrying this evidence is the suite with the known-flaky member, so a red `-- --ignored` run has to be read test by test rather than by exit code.
+
 - [x] **Q1 — exact-shape output reuse holds, and is strictly exact.** A correctly-shaped slot is written into in place, sentinels gone. Every other shape is rejected and never silently resized — including a same-element-count `[2,13]`. **Correction to this plan: there are TWO rejection sites, not one.** Static dims fail *pre-execution*; only dynamic dims reach the `execution_frame.cc:191-209` message originally cited here.
 - [x] **Q2 — a failing `Run` leaves the caller's `OrtValue` completely alone.** Measured across three failure classes: the slot is unchanged and there are **zero** `Free` calls through a caller-supplied `OrtAllocator`, with a control proving that counter does fire. **T2-04 is unblocked and keeps its planned shape** — the double free it fixes is the crate's, not ORT's. *Not covered:* OOM, EP failure, and termination — re-measure the terminate path in T2-02.
 - [x] **Q3 — aliasing WORKS; it is not unproven.** On `dmmha_self_attn.onnx` (`past_present_share_buffer=1`), one buffer serves as a genuine in-place KV cache through both plain `Run` and `IoBinding`: sentinels 256→192→128→64, exactly one position row written per step, no copy. Bounded — CPU EP only, requires a share-buffer graph, undocumented upstream.

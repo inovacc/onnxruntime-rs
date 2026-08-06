@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:007 (RFC 3339) 2026-08-06T17:05:12Z -->
+<!-- rev:008 (RFC 3339) 2026-08-06T18:07:18Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -466,7 +466,61 @@ not "simplify" it away.
 
 ---
 
-## Accepted and recorded
+### BL-022 — `BoundOutputs` cannot yield owned `Value`s, so an `IoBinding` decode loop copies
+
+**Status:** OPEN — deferred; **the obvious fix is not blanket-sound**, see below
+**Area:** `onnxruntime/src/io_binding.rs` (`BoundOutputs`)
+**Found:** Plan 3 final review
+
+`BoundOutputs` hands out `&Value` and nothing else: `get`, `iter`, `Index` and
+`IntoIterator for &BoundOutputs` all borrow. There is no `into_values()`, no
+`remove(name)`, no owned form at all. `Outputs` — the plain `Session::run`
+result — *does* let a caller take ownership (`decode.rs` feeds one run's
+`present_N` straight back in as the next step's `past_N`, moving them).
+
+So a decode loop written on `IoBinding` has to **copy** each output it wants to
+carry forward, where the same loop on `Session::run` moves it. That is the
+capability gap, and it is real: the type built specifically for persistent
+decode bindings is the one that cannot hand a tensor forward.
+
+#### Why the obvious fix is not blanket-sound
+
+The obvious fix is `fn into_values(self) -> Vec<Value>`, moving the `Value`s out.
+It is sound for *some* of the entries and unsound for others, and the type does
+not currently distinguish them:
+
+* For an output bound with **`bind_output_to_device`**, the runtime allocated the
+  tensor. The `OrtValue` `GetBoundOutputValues` returns owns its own storage,
+  and handing it out as a `Value` is exactly what `Session::run` already does
+  with an inference output. Sound.
+* For an output bound with **`bind_output`** or **`bind_input_output`**, the
+  runtime wrote into a buffer *this crate* supplied — the `Box<Vec<T>>` inside
+  the `Value` that `IoBinding::retained` owns. The returned `OrtValue` points
+  **into that buffer** and does not own it
+  (`CreateTensorWithDataAsOrtValue` only borrows: "`ReleaseValue` won't release
+  `p_data`", `onnxruntime_c_api.h:1894`). A `Value` handed out from there would
+  be a pointer into memory owned by the binding, and it would outlive that
+  memory the moment the binding is dropped, `clear_outputs()` is called, or the
+  same name is rebound — **use-after-free, from entirely safe code**.
+
+Today the `'b` borrow on `BoundOutputs<'b>` is what prevents that, and it
+prevents it uniformly by preventing *everything*. That is why the borrow is
+there, and why removing it wholesale is not a simplification.
+
+A real fix has to distinguish the two cases. Sketches, none implemented:
+
+* Track per bound-output name which of the two kinds it is (the binding already
+  knows — `retained` holds a tensor for one kind and not the other), and offer
+  `take(name) -> Result<Value>` that succeeds only for the runtime-allocated
+  kind and returns a named error for the other.
+* Or offer `into_owned()` that *copies* explicitly, so the copy is at least
+  visible at the call site instead of being written out by hand at every one.
+
+**This reasoning exists nowhere else in the tree**, which is the main reason for
+this entry: a future task told only "make `BoundOutputs` yield owned values"
+would write `into_values()`, watch the whole suite pass — nothing currently
+binds an output *and* drops the binding while holding a result — and ship a
+use-after-free.
 
 These are decisions, not defects. They are written down so the next reviewer to
 notice one lands on the decision instead of re-opening it.

@@ -1,6 +1,6 @@
 # onnxruntime-rs
 
-<!-- rev:007 (RFC 3339) 2026-08-06T08:38:55Z -->
+<!-- rev:008 (RFC 3339) 2026-08-06T18:07:18Z -->
 
 Rust bindings to [Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime)
 C API, targeting **ONNX Runtime 1.28.0**.
@@ -244,8 +244,8 @@ These five commands are expected to pass clean on this branch. There is no CI
 here, by standing project decision, so nothing runs them for you — a
 newcomer who only follows "Setup" above will build and test but never learn
 that `clippy`, `fmt` and `audit` are expected to pass too. If you change
-something, run all five; a failure is a regression to chase down, not
-pre-existing noise.
+something, run all five — and the sixth below, which is required rather than
+optional; a failure is a regression to chase down, not pre-existing noise.
 
 ```powershell
 cargo build --workspace                 # -> 0
@@ -256,6 +256,36 @@ cargo clippy --workspace --all-targets  # -> 0  (unsafe_op_in_unsafe_fn and
 cargo fmt --all --check                 # -> 0
 cargo audit                             # -> 0
 ```
+
+### And a sixth, required before trusting Tier 2
+
+```powershell
+cargo test --workspace -- --ignored     # needs the submodule; see below
+```
+
+This is **not** optional extra coverage. Several of the crate's load-bearing
+claims are carried by `#[ignore]`d tests and by nothing else, so gate 2 above
+passing says nothing about them:
+
+- `tests/io_binding.rs::an_in_place_kv_cache_through_one_binding` is the **sole**
+  evidence that `docs/ISSUES.md` **ISS-006**'s aliasing half is closed — one
+  buffer serving as both `past_k` and `present_k`, written in place.
+- all four contract probes in `tests/contract_probes.rs` — the measured answers
+  that six Plan 3 tasks were designed *around*, including the one
+  (`Q2`) that `Session::run_into`'s whole ownership design rests on.
+
+They are `#[ignore]`d because they read fixtures from the
+`third_party/onnxruntime` submodule, and the default `cargo test` must never
+need it (`onnxruntime/tests/data/README.md`). That is the right call; the point
+is that the evidence lives *outside* the five gates, so a green five is not a
+green Tier 2.
+
+Read this run test by test, not by its exit code:
+`docs/BUGS.md` **BUG-004** records the ignored suite as **flaky** —
+`sequential_environment_creation` asserts that two `OrtEnv` allocations differ,
+which is a bet against the allocator reusing a block it just freed, and it has
+been observed failing. A red run here may be that test and nothing else. Check
+which test failed before treating it as a regression.
 
 Two things to read accurately, not just the exit codes:
 
