@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:007 (RFC 3339) 2026-08-06T08:16:58Z -->
+<!-- rev:008 (RFC 3339) 2026-08-06T08:38:55Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -183,22 +183,32 @@ only extends the Win32 `MAX_PATH` limit for applications whose manifest
 declares `longPathAware`, and Git for Windows' own checkout machinery may not
 consistently benefit from the registry setting the way that might suggest.
 
-If the submodule is already dirty, re-running `git submodule update --init
-third_party/onnxruntime` (or `git submodule deinit -f third_party/onnxruntime`
-first, then re-init) after setting `core.longpaths` may recover some of the
-files, but reaching a fully clean `git status` is not guaranteed. `.gitmodules`
-also sets `shallow = true`, which reduces total transfer but does not by
-itself change which paths are long.
+If the submodule is already dirty, **re-running either documented recovery
+step does not fix it.** A third, independent fresh-clone verification
+(`.superpowers/sdd/fresh-clone-verification-final.md`, 2026-08-06) measured
+both attempts directly, on the same machine, with both `core.longpaths` and
+`LongPathsEnabled` already active: re-running `git submodule update --init
+third_party/onnxruntime` left the inner `git status --short` reporting
+**626 files** missing — unchanged from the count immediately after the first
+init — and `git submodule deinit -f third_party/onnxruntime` followed by a
+re-init (a full re-clone of the submodule, 10.5 s) also left **626 files**
+missing, with identical `could not open directory` warnings both times.
+Neither documented recovery step is a fix; both are measured no-ops.
+`.gitmodules` also sets `shallow = true`, which reduces total transfer but
+does not by itself change which paths are long.
 
-**Build and tests are unaffected either way, mitigation applied or not.**
-`cargo build` and `cargo test` (both `-p onnxruntime-sys` and `--workspace`)
-only ever read the shallow `include/onnxruntime/core/session/` header paths,
-which check out successfully regardless of this issue — confirmed on both
-verification runs (20/20 tests passed on the first run, then 72 passed / 0
-failed / 2 ignored on the second) against a submodule left dirty by this
-exact failure. **A dirty `git status` on `third_party/onnxruntime` after
-setup is therefore expected on Windows and is not, by itself, a sign of a
-broken checkout.**
+**Build and tests are unaffected either way, mitigation applied or not, and
+regardless of whether recovery was attempted.** `cargo build` and
+`cargo test` (both `-p onnxruntime-sys` and `--workspace`) only ever read the
+shallow `include/onnxruntime/core/session/` header paths, which check out
+successfully regardless of this issue — confirmed across all three
+verification runs (20/20 tests passed on the first, 72 passed / 0 failed / 2
+ignored on the second, and Gate 2 green again on the third) against a
+submodule left dirty by this exact failure. **A dirty `git status` on
+`third_party/onnxruntime` after setup is therefore expected on Windows and is
+not, by itself, a sign of a broken checkout — the correct response is to
+ignore it, not to attempt recovery; neither documented recovery step clears
+it (see above).**
 
 ---
 

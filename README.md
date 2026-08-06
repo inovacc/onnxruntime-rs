@@ -1,6 +1,6 @@
 # onnxruntime-rs
 
-<!-- rev:006 (RFC 3339) 2026-08-06T08:16:58Z -->
+<!-- rev:007 (RFC 3339) 2026-08-06T08:38:55Z -->
 
 Rust bindings to [Microsoft's ONNX Runtime](https://github.com/microsoft/onnxruntime)
 C API, targeting **ONNX Runtime 1.28.0**.
@@ -127,15 +127,24 @@ showing the submodule as modified/dirty. Before initialising, run:
 git config --global core.longpaths true
 ```
 
-If you already hit this (a dirty submodule after the command above), that
-setting alone will not fix an existing broken checkout — re-run
-`git submodule update --init third_party/onnxruntime` after setting it (or
-`git submodule deinit -f third_party/onnxruntime` first, then re-init).
+If you already hit this (a dirty submodule after the command above), **do not
+try to recover it — neither obvious fix works.** Measured directly on this
+project (`.superpowers/sdd/fresh-clone-verification-final.md`, 2026-08-06)
+with `core.longpaths` and the Windows `LongPathsEnabled` registry key both
+already active: re-running `git submodule update --init
+third_party/onnxruntime` left the same **626 files** missing as before it
+ran, and `git submodule deinit -f third_party/onnxruntime` followed by a
+re-init (a full re-clone of the submodule) also left **626 files** missing.
+Both are measured no-ops against this failure; `core.longpaths` and
+`LongPathsEnabled` reduce how many files go missing but do not eliminate it
+(see [`docs/ISSUES.md`](docs/ISSUES.md), ISS-004, for the 531-vs-626 data).
 
-Either way, **this does not affect `cargo build` or `cargo test`.** The build
-only reads the shallow `include/.../session/` header paths, which are never
-among the long ones that fail; the affected files live under directories this
-crate never opens. See [`docs/ISSUES.md`](docs/ISSUES.md) (ISS-004).
+**This does not affect `cargo build` or `cargo test` either way, and that is
+what makes the correct response "ignore it," not "attempt recovery."** The
+build only reads the shallow `include/.../session/` header paths, which are
+never among the long ones that fail; the affected files live under
+directories this crate never opens. See [`docs/ISSUES.md`](docs/ISSUES.md)
+(ISS-004).
 
 ### 2. Fetch a runtime
 
