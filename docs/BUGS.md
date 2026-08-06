@@ -1,6 +1,6 @@
 # Bugs
 
-<!-- rev:006 (RFC 3339) 2026-08-06T20:55:10Z -->
+<!-- rev:007 (RFC 3339) 2026-08-06T21:02:30Z -->
 
 Known **defects** — behaviour that is wrong and should be fixed. Constraints
 accepted on purpose, or imposed by the platform, belong in `docs/ISSUES.md`.
@@ -184,7 +184,7 @@ unaffected and continues to point at the real `inovacc` repository.
 
 ## BUG-003 — `assert_not_null_pointer` reports the opposite of what happened
 
-**Status:** OPEN
+**Status:** RESOLVED in `be5c681` (*fix(onnxruntime): assert_not_null_pointer reported the inverse of what happened*)
 **Area:** `onnxruntime/src/error.rs` (`assert_not_null_pointer`)
 **Found:** Plan 2 Task 6 (`Session::run` and the RAII sweep), while deleting its
 sibling `assert_null_pointer`
@@ -228,6 +228,70 @@ Recorded here rather than fixed silently.
 One line: `PointerShouldBeNull` → `PointerShouldNotBeNull`. After it,
 `PointerShouldBeNull` has no constructor left anywhere in the crate — decide
 then whether the variant stays as public API or goes.
+
+---
+
+### Resolution
+
+The one line was changed, and three things were done around it.
+
+**The variant went.** `PointerShouldBeNull` is deleted. This expression was its
+only constructor, and its honest sibling `assert_null_pointer` — the function
+that could have produced it truthfully — was already removed in Plan 2 Task 6.
+Keeping it would have left a `pub` variant a caller can match on and never
+reach, which is exactly the defect `docs/BACKLOG.md` BL-013 records for
+`NonMatchingDimensions`. `OrtError` is `#[non_exhaustive]` and the crate is
+`publish = false`, so the removal is a smaller break than it looks.
+
+**The shape changed.** The body is now an `if` rather than
+`(!ptr.is_null()).then(|| ()).ok_or_else(...)`. With the predicate and the error
+name on separate lines of one expression, the two can disagree while neither
+line looks wrong on its own — which is how this survived review.
+
+**The branch is now exercised.** `error::assert_tests` adds two tests. The one
+that matters enters the failing path and compares the *rendered string*, not
+just the variant, because the string is what a reader sees:
+
+```
+assert_eq!(err.to_string(), "Session pointer should not be null");
+```
+
+Falsified by reintroducing the old variant and the inverted arm — the exact
+pre-fix code — which turns it red with
+`expected PointerShouldNotBeNull("Session"), got PointerShouldBeNull("Session")`
+(`.scripts/12-G_falsify.out.txt`, mutation F1).
+
+That the branch had **no test at all** is as much the finding as the message
+was. A wrong string on a path nothing enters costs nothing until it is entered
+for real, at which point it costs a debugging session — so "which diagnostics
+has anything ever actually seen?" is worth asking of the rest of the crate too.
+
+### Was the same inversion anywhere else?
+
+**No — this was the only one.** Swept every refusal in the safe crate that
+reports on a pointer or a predicate:
+
+* every other null refusal already names the null path correctly —
+  `NonNull::new(...).ok_or_else(PointerShouldNotBeNull)` in `value.rs` (×5),
+  `session.rs` (×3), `io_binding.rs` (×3, two of them explicit `is_null()`
+  branches) and `run_options.rs` (×2);
+* the two remaining `bool::then(...).ok_or...` predicates both match their
+  errors: `(num_nodes != 0) → InOutCount("No nodes in model")`
+  (`session.rs:1668`) and `(type_sys != …UNDEFINED) → UndefinedTensorElementType`
+  (`session.rs:1828`).
+
+**One nearby finding, not fixed here and not an inversion.**
+`OrtError::CreateCpuMemoryInfo` carries `#[error("Failed to get dimensions: {0}")]`
+(`error.rs:70-72`) — a copy of the message on `GetDimensions` two variants above
+it. It is misdescription rather than contradiction: a caller told "failed to get
+dimensions" when `CreateCpuMemoryInfo` failed looks in the wrong place, but not
+in the *opposite* place. It is recorded here rather than as its own entry
+because this pass was scoped to three named items; it wants a variant-by-variant
+audit of the `#[error]` strings, which is a separate piece of work.
+
+Two corrections to this entry's own text, for the record: the blast-radius
+paragraph says "Nine call sites" and then lists ten (`session.rs` ×6 +
+`memory.rs` ×1 + `tensor/ort_tensor.rs` ×3). Ten is right.
 
 ---
 
