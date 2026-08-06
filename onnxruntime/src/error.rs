@@ -153,9 +153,15 @@ pub enum OrtError {
     #[error("Failed to download ONNX model: {0}")]
     DownloadError(#[from] OrtDownloadError),
 
-    /// Dimensions of input data and ONNX model loaded from file do not match
-    #[error("Dimensions do not match: {0:?}")]
-    NonMatchingDimensions(NonMatchingDimensionsError),
+    // `NonMatchingDimensions(NonMatchingDimensionsError)` used to sit here, and
+    // the `NonMatchingDimensionsError` enum below it. Both are deleted: Plan 2
+    // Task 6 replaced the positional `validate_input_shapes` that was their only
+    // producer with the by-name `validate_inputs`, which reports
+    // `UnknownInputName` / `MissingInput` / `DuplicateInput` /
+    // `InputShapeMismatch` instead -- errors that can name *which* input is
+    // wrong, which the positional ones could not. Nothing has constructed them
+    // since, and nothing could: the constructor was private. See
+    // `docs/BACKLOG.md` BL-013.
     /// File does not exists
     #[error("File {filename:?} does not exists")]
     FileDoesNotExists {
@@ -415,37 +421,6 @@ pub enum OrtError {
     },
 }
 
-/// Error used when dimensions of input (from model and from inference call)
-/// do not match (as they should).
-#[non_exhaustive]
-#[derive(Error, Debug)]
-pub enum NonMatchingDimensionsError {
-    /// Number of inputs from model does not match number of inputs from inference call
-    #[error(
-        "Non-matching number of inputs: {inference_input_count:?} for input vs {model_input_count:?} for model (inputs: {inference_input:?}, model: {model_input:?})"
-    )]
-    InputsCount {
-        /// Number of input dimensions used by inference call
-        inference_input_count: usize,
-        /// Number of input dimensions defined in model
-        model_input_count: usize,
-        /// Input dimensions used by inference call
-        inference_input: Vec<Vec<usize>>,
-        /// Input dimensions defined in model
-        model_input: Vec<Vec<Option<u32>>>,
-    },
-    /// Inputs length from model does not match the expected input from inference call
-    #[error(
-        "Different input lengths: Expected Input: {model_input:?} vs Received Input: {inference_input:?}"
-    )]
-    InputsLength {
-        /// Input dimensions used by inference call
-        inference_input: Vec<Vec<usize>>,
-        /// Input dimensions defined in model
-        model_input: Vec<Vec<Option<u32>>>,
-    },
-}
-
 /// Error details when ONNX C API fail
 #[non_exhaustive]
 #[derive(Error, Debug)]
@@ -647,10 +622,11 @@ impl Drop for Status {
 /// `OrtError::PointerShouldBeNull` was deleted with this fix rather than left
 /// behind: it was the only reference to it in the crate, so keeping it would
 /// have left a `pub` variant a caller can match on and never reach -- the same
-/// defect `docs/BACKLOG.md` BL-013 records for
-/// `OrtError::NonMatchingDimensions`. Its sibling `assert_null_pointer`, the
-/// only thing that could ever have produced it honestly, was already deleted in
-/// Plan 2 Task 6 (see the note above this function).
+/// defect `docs/BACKLOG.md` BL-013 recorded for
+/// `OrtError::NonMatchingDimensions`, closed the same way. Its sibling
+/// `assert_null_pointer`, the only thing that could ever have produced it
+/// honestly, was already deleted in Plan 2 Task 6 (see the note above this
+/// function).
 ///
 /// Written as an `if` rather than the previous
 /// `(!ptr.is_null()).then(|| ()).ok_or_else(...)`: with the predicate and the
