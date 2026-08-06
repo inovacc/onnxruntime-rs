@@ -34,15 +34,12 @@
 # Both quotes are from the Cargo Book, "Configuration" -> "[env]"
 # (https://doc.rust-lang.org/cargo/reference/config.html#env), verified against
 # cargo 1.96.0 behaviour -- see .scripts/68-B_test_default_env.out.txt.
+# There is deliberately NO `[build] target-dir` here. One was added in c8de72e
+# and removed again: `target-dir = "C:/temp/onnx/target"` is machine-specific,
+# and on a non-Windows host that string is not an absolute path at all -- it is
+# a RELATIVE one, so cargo creates a directory literally named `C:` in the repo
+# root, which no `.gitignore` entry covers. See docs/ISSUES.md ISS-007. Redirect
+# build output per-machine instead: `CARGO_TARGET_DIR` in the environment, or a
+# `[build] target-dir` in the user-level `~/.cargo/config.toml`.
 [env]
 ORT_DYLIB_PATH = { value = "third_party/runtime/onnxruntime-win-x64-1.28.0/lib/onnxruntime.dll", relative = true, force = false }
-
-# Build output goes to a fixed absolute path rather than ./target.
-#
-# NOTE: this is a MACHINE-SPECIFIC absolute path in a tracked file. On another
-# machine cargo will silently create C:\temp\onnx\target there too, which is
-# surprising rather than broken. If that matters, delete this block and set
-# CARGO_TARGET_DIR in your environment, or put it in ~/.cargo/config.toml
-# instead, where it stays personal.
-[build]
-target-dir = "C:/temp/onnx/target"
