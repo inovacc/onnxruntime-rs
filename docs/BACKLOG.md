@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:011 (RFC 3339) 2026-08-06T20:59:45Z -->
+<!-- rev:012 (RFC 3339) 2026-08-06T21:43:55Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -356,9 +356,11 @@ feature-gated code compiles cleanly.
 
 ### BL-018 — overridable initializers are unreachable, so genuinely optional model inputs cannot be fed
 
-**Status:** OPEN — missing capability, not a trade-off
+**Status:** RESOLVED in `6365e76` (*feat(session)!: expose overridable
+initializers so optional inputs can be fed*)
 **Area:** `onnxruntime/src/session.rs` (the `dangerous` module, `Session::run`)
 **Found:** Plan 2 final review pass
+**Closed:** the fix below, falsified three ways
 
 ONNX Runtime splits a graph's feedable tensors in two. `SessionGetInputCount` /
 `SessionGetInputName` report the **required** inputs; `SessionGetOverridableInitializerCount`
@@ -386,6 +388,80 @@ that reads the inputs, expose them as a separate `Session::overridable_initializ
 field (separate, because they are optional and required inputs are not), and let
 `validate_inputs` accept a name from either list while still demanding every
 *required* input.
+
+### Resolution — implemented as written above
+
+The fix followed that sketch exactly, so only what it did not say is recorded
+here.
+
+**The introspection path was extended, not paralleled.**
+`SessionGetOverridableInitializerName` and
+`SessionGetOverridableInitializerTypeInfo` have signatures *identical* to their
+input counterparts, so `extract_overridable_initializer` reuses
+`extract_io_name` and `extract_io` verbatim and inherits their release guards —
+`AllocatedName` freeing the allocator's buffer, `TypeInfo` releasing the
+`OrtTypeInfo` on every `?` — rather than restating them. A second copy of those
+guards would have been a second place for the release to be got wrong.
+
+**Only the count needed a function of its own, and that is the trap.**
+`extract_io_count` rejects a count of zero with `"No nodes in model"` — a
+defensible reading for inputs and outputs, and simply wrong here, because most
+models expose no overridable initializer at all. Sharing it would have made
+**every ordinary model fail to load**: a regression far larger than the feature.
+This was not reasoned about and left; it was falsified — routing the count
+through `extract_io_count` makes
+`a_model_with_no_overridable_initializers_loads_and_reports_none` fail with
+`InOutCount(Msg("No nodes in model"))`.
+
+**Initializer-named errors, as the BL-013 note asked for.**
+`UnknownFeedName { name, inputs, overridable_initializers }`,
+`DuplicateInitializerOverride { name }` and
+`InitializerShapeMismatch { name, actual, expected }`. `UnknownFeedName` carries
+**both** lists because both are feedable; naming only the inputs would have been
+true and useless, since the name a caller needs is in the other one.
+`InitializerShapeMismatch` is separate from `InputShapeMismatch` because telling
+a caller their *input* `optional_input` is the wrong shape, when the model
+declares no such input, points at the wrong list.
+
+**Blast radius.** `Session::run` / `run_with_options` now report
+`UnknownFeedName` where they used to report `UnknownInputName`, so the fix
+commit is marked `!`. `UnknownInputName` is **not** deleted and **not**
+unconstructible — `IoBinding::bind_input` still raises it, and there the input
+list genuinely is the whole set of acceptable names. That distinction is
+documented at both variants.
+
+**What was deliberately left undone.** `IoBinding` still accepts declared inputs
+only. Whether ONNX Runtime's `BindInput` would accept an overridable initializer
+was **not measured**, and adding the capability on the strength of an assumption
+— in the file BL-021 asks not to be disturbed — was not worth it here. So the
+two entry points now differ in what they accept, which is stated in
+`bind_input`'s errors and in `UnknownInputName`'s documentation rather than left
+for a reader to discover.
+
+**Falsification.** The one test that decides the item is
+`overriding_the_initializer_changes_the_output`: the same graph, the same
+required inputs, run twice, and the results must **differ**. Fixture
+`tests/data/optional_inputs_ir4.onnx` (433 bytes, vendored byte-identical from
+the submodule at `da9b5e3`; upstream named its graph `ModelWithOptionalInputs`),
+`add_output = required_input + optional_input`, initializer default `1.0`:
+
+| run | `optional_input` | `add_output` | `identity_output` (control) |
+|---|---|---|---|
+| default | not fed | `11.0` | `7.0` |
+| overridden | `100.0` | `110.0` | `7.0` |
+
+The default value is pinned *behaviourally* (`10 + 1 == 11`), so the test cannot
+drift away from the fixture. Making `run_inner` drop initializer feeds after
+validation — "accepted the name, returned `Ok`, kept the default" — turns that
+test red with `left: 11.0, right: 110.0`, and forcing the initializer count to
+zero (the pre-fix state) turns six of the nine tests red. Both mutations were
+run and reverted.
+
+The fixture choice was itself a decision: **56 of the submodule's 874 models**
+declare an overridable initializer, and upstream's obvious-looking
+`overridable_initializer.onnx` was rejected because every node in it is
+`Identity` — the output *is* the fed value, so "the override worked" and "the
+value was echoed" would be the same observation and a broken override could pass.
 
 ---
 
@@ -468,10 +544,13 @@ this was usability.
 
 ### BL-020 — `SynchronizeBoundInputs` / `SynchronizeBoundOutputs` are bound in `-sys` but not wrapped
 
-**Status:** OPEN — deferred; purely additive
+**Status:** RESOLVED in `b5a5ec3` (*feat(io-binding): wrap
+SynchronizeBoundInputs/SynchronizeBoundOutputs*) — wrapped, with the deferral's
+own objection carried into the documentation rather than answered
 **Area:** `onnxruntime/src/io_binding.rs`; bound at
 `onnxruntime-sys/src/generated/windows/x86_64/bindings.rs:2991-2995`
 **Found:** Plan 3 T2-05/T2-06 self-review
+**Closed:** the fix below
 
 `IoBinding` wraps ten of the twelve `OrtIoBinding` members. The two it does not
 are the synchronisation barriers, which ONNX Runtime documents as "necessary for
@@ -485,6 +564,49 @@ Wrapping them now would add public API that no test in this repository can
 exercise for effect. They belong with the first execution provider that needs
 them, which is also the first point at which "did the barrier do anything?" is a
 question that can be answered rather than asserted.
+
+### Resolution — wrapped, and the deferral's objection is still true
+
+`IoBinding::synchronize_inputs` / `synchronize_outputs`, each routing its
+`OrtStatus` into a dedicated `OrtError::SynchronizeBoundInputs` /
+`SynchronizeBoundOutputs`. Named per call, following this module's settled
+convention and for the reason `RunWithBinding` is distinct from `Run`: the two
+barriers are separate C calls over separate node-info maps
+(`IOBinding.cc:71-79`) and one can fail while the other does not.
+
+**The paragraph above was not refuted, and nothing here pretends it was.** No
+test in this repository can exercise these calls *for effect*, and the ones
+added do not try to. What changed is the judgement about what to do with that
+fact: the calls are wired, and the limitation is written into the method
+documentation where a caller reads it, instead of being kept out of the API
+where only this file records it. `bind_input` already carries the same shape of
+statement about `utils.cc:212-217` ("This crate has measured CPU only"), so the
+precedent for shipping an honestly-bounded capability was already set here.
+
+**What the test shows, and what it cannot.**
+`the_synchronisation_barriers_are_wired_up_and_change_nothing_on_cpu` shows the
+vtable slot is reachable in the loaded 1.28.0 runtime, the binding pointer is
+accepted, the status is routed rather than dropped, the calls work before any
+binding exists and are not one-shot, and the numbers around a run are
+bit-identical to a run without them. It shows **nothing whatsoever about
+synchronisation**: `SyncProviders` collects only providers that are
+`!= kCpuExecutionProvider` (`IOBinding.cc:55`), so on a CPU-only graph the
+provider set is empty, the `Sync()` loop (`:60-67`) never runs, and
+`Status::OK()` comes back having called nothing. Off-CPU behaviour is
+**unverified by this crate** — that sentence is in both method docs, in the test
+doc and in the commit message, because a green run here is exactly the kind of
+evidence that gets mistaken for more than it is.
+
+The test doc also names two defects it structurally **cannot** catch: an
+implementation that swapped the two vtable slots (both no-ops, no observable
+difference on CPU), and one that returned `Ok(())` without calling anything —
+which is why the falsification below was run rather than relied on being
+unnecessary.
+
+**Falsification.** `synchronize_inputs` was made to return `Err` before reaching
+the runtime; the test failed with
+`SynchronizeBoundInputs(Msg("falsification mutant"))` at exit 101. Reverted, and
+the tree checked clean of the mutant afterwards.
 
 ---
 
