@@ -647,6 +647,88 @@ impl<'s> IoBinding<'s> {
         self.forget_role(Role::Output);
     }
 
+    /// Asks the execution providers behind the bound **inputs** to synchronise.
+    ///
+    /// # This is a no-op on the only execution provider this crate can reach
+    ///
+    /// Say that first, because a passing test here proves nothing else. ONNX
+    /// Runtime documents the call as "necessary for some providers, such as cuda,
+    /// in case the system that allocated bound memory operated on a different
+    /// stream", and as "provider specific and could be a no-op"
+    /// (`bindings.rs:2990`). Its implementation walks the session's *input* node
+    /// info map and collects the providers to synchronise, filtering with
+    ///
+    /// ```text
+    /// if (node_info.p_node && node_info.p_node->GetExecutionProviderType() != onnxruntime::kCpuExecutionProvider) {
+    ///   providers.insert(node_info.p_node->GetExecutionProviderType());
+    /// }
+    /// ```
+    ///
+    /// -- `IOBinding.cc:55`, inside `SyncProviders` (`:50-69`), which
+    /// `IOBinding::SynchronizeInputs` (`:71-74`) is a one-line wrapper over.
+    /// Every CPU node is excluded by that condition, so on a CPU-only graph the
+    /// provider set is empty, no `Sync()` is called, and `Status::OK()` comes
+    /// back having done nothing.
+    ///
+    /// The CPU execution provider is the only one this crate can select. So:
+    ///
+    /// * what is exercised here is the **wiring** -- that the vtable slot is
+    ///   reached, the binding pointer is passed correctly, and a status is routed
+    ///   into [`OrtError::SynchronizeBoundInputs`] rather than dropped;
+    /// * what is **not** exercised, and is **unverified by this crate**, is
+    ///   whether the barrier does the thing its name describes on a provider
+    ///   where it is not a no-op. Nothing in this repository has ever run against
+    ///   such a provider, so `Ok(())` from this method is not evidence that any
+    ///   device was synchronised.
+    ///
+    /// Calling it on CPU is harmless and correct: code written to be portable
+    /// across execution providers should call it where the C API says to, and on
+    /// CPU it costs one vtable call.
+    ///
+    /// # Errors
+    ///
+    /// * [`OrtError::SynchronizeBoundInputs`] -- a provider's `Sync()` reported a
+    ///   failure (`IOBinding.cc:66`). Unreachable on CPU, where the loop that
+    ///   would call it never runs.
+    pub fn synchronize_inputs(&mut self) -> Result<()> {
+        let api = api()?;
+        // SAFETY: `self.ptr` is the live `OrtIoBinding` this type owns and
+        // released only by its own `Drop`; `&mut self` is held for the whole
+        // call, so nothing can release it meanwhile. The C declaration is
+        // `_Inout_ OrtIoBinding*` (`bindings.rs:2990-2992`) and takes no other
+        // argument, so there is no buffer whose lifetime has to outlive the call.
+        let status = unsafe { api.SynchronizeBoundInputs.unwrap()(self.ptr.as_ptr()) };
+        // SAFETY: `status` is the value `SynchronizeBoundInputs` just returned, so
+        // it is null or an `OrtStatus` this process owns and has not released, and
+        // it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::SynchronizeBoundInputs)
+    }
+
+    /// Asks the execution providers behind the bound **outputs** to synchronise.
+    ///
+    /// The mirror of [`synchronize_inputs`](Self::synchronize_inputs), over the
+    /// session's *output* node info map instead of its input one
+    /// (`IOBinding.cc:76-79`). Everything that method documents applies here
+    /// unchanged, including the part that matters most: **it is a no-op on the
+    /// CPU execution provider**, which is the only one this crate can reach, so a
+    /// passing test shows the call is wired up and shows nothing at all about
+    /// synchronisation. Off-CPU behaviour is unverified by this crate.
+    ///
+    /// # Errors
+    ///
+    /// * [`OrtError::SynchronizeBoundOutputs`] -- a provider's `Sync()` reported
+    ///   a failure. Unreachable on CPU.
+    pub fn synchronize_outputs(&mut self) -> Result<()> {
+        let api = api()?;
+        // SAFETY: as in `synchronize_inputs`, for `SynchronizeBoundOutputs`,
+        // which has the identical declaration (`bindings.rs:2993-2995`).
+        let status = unsafe { api.SynchronizeBoundOutputs.unwrap()(self.ptr.as_ptr()) };
+        // SAFETY: `status` is the value `SynchronizeBoundOutputs` just returned, so
+        // it is null or an `OrtStatus` this process owns and has not released, and
+        // it is not used again after ownership transfers here.
+        unsafe { status_to_result(status) }.map_err(OrtError::SynchronizeBoundOutputs)
+    }
+
     /// The tensor currently bound to the model input `name`.
     ///
     /// `None` for a name nothing is bound to.

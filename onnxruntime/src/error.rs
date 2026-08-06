@@ -157,6 +157,21 @@ pub enum OrtError {
         /// How many values `GetBoundOutputValues` reported.
         values: usize,
     },
+    /// Error occurred when synchronizing an [`IoBinding`](crate::IoBinding)'s
+    /// bound **inputs**.
+    ///
+    /// Its own variant rather than a shared one, for the reason
+    /// [`OrtError::RunWithBinding`] is distinct from [`OrtError::Run`]: the two
+    /// synchronisation barriers are distinct C calls over distinct node-info maps
+    /// (`IOBinding.cc:71-79`) and one can fail while the other does not.
+    #[error("Failed to synchronize the bound inputs: {0}")]
+    SynchronizeBoundInputs(OrtApiError),
+    /// Error occurred when synchronizing an [`IoBinding`](crate::IoBinding)'s
+    /// bound **outputs**.
+    ///
+    /// See [`OrtError::SynchronizeBoundInputs`].
+    #[error("Failed to synchronize the bound outputs: {0}")]
+    SynchronizeBoundOutputs(OrtApiError),
 
     /// Error occurred when downloading a pre-trained ONNX model from the [ONNX Model Zoo](https://github.com/onnx/models)
     #[error("Failed to download ONNX model: {0}")]

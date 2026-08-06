@@ -653,6 +653,101 @@ fn one_binding_serves_many_runs_without_reallocating() {
 }
 
 // ---------------------------------------------------------------------------
+// The synchronisation barriers — wiring only, and that is the entire claim
+// ---------------------------------------------------------------------------
+
+/// `synchronize_inputs` and `synchronize_outputs` reach the runtime, hand it the
+/// binding, and route the status back.
+///
+/// # What this test does NOT show
+///
+/// **It shows nothing whatsoever about synchronisation**, and the fact that it
+/// passes is not evidence that any device was synchronised. On the CPU execution
+/// provider -- the only one this crate can select, and the only one anything in
+/// this repository has ever run against -- both calls are documented no-ops and
+/// are no-ops in the source: `SyncProviders` collects only providers that are
+/// `!= kCpuExecutionProvider` (`IOBinding.cc:55`), so on a CPU-only graph the set
+/// is empty, the `Sync()` loop (`:60-67`) never runs, and `Status::OK()` comes
+/// back having called nothing.
+///
+/// Two specific things this test is therefore unable to detect, said plainly so
+/// that a later reader does not mistake a green run for coverage:
+///
+/// * an implementation that swapped the two vtable slots -- `synchronize_inputs`
+///   calling `SynchronizeBoundOutputs` and vice versa -- would pass this test,
+///   because both are no-ops over different node-info maps and neither produces
+///   an observable difference on CPU;
+/// * an implementation that did nothing at all beyond returning `Ok(())` would
+///   pass every assertion below except by way of the deliberate mutation
+///   recorded in the report for this change, which is why that mutation was run.
+///
+/// # What it does show
+///
+/// That the vtable slot exists in the loaded 1.28.0 runtime and is reachable,
+/// that the binding pointer is accepted, that the returned `OrtStatus` is routed
+/// rather than dropped, and that calling the barriers around a run leaves the
+/// numbers bit-identical to a run without them -- which is what "no-op" means
+/// where it can be observed at all.
+#[test]
+fn the_synchronisation_barriers_are_wired_up_and_change_nothing_on_cpu() {
+    let environment = environment("io_binding_sync");
+    let session = session(&environment, voice_model());
+    let expected = reference(&session, INPUT);
+
+    let mut binding = session.io_binding().unwrap();
+
+    // Before anything is bound. `SyncProviders` walks the *session's* node-info
+    // maps, not the binding's feeds, so an empty binding is a legal argument --
+    // and if that ever stopped being true this would be the first thing to fail.
+    binding.synchronize_inputs().unwrap();
+    binding.synchronize_outputs().unwrap();
+
+    binding
+        .bind_input("input_1", Value::from_vec(INPUT.to_vec(), [1, 6]).unwrap())
+        .unwrap();
+    binding.bind_output_to_device("dense_1").unwrap();
+
+    // The documented ordering: inputs before the run, outputs after it.
+    binding.synchronize_inputs().unwrap();
+
+    let outputs = binding.run().unwrap();
+    assert_eq!(outputs.len(), 1);
+    let produced: Vec<f32> = outputs[0]
+        .try_view::<f32>()
+        .unwrap()
+        .iter()
+        .copied()
+        .collect();
+    drop(outputs);
+
+    binding.synchronize_outputs().unwrap();
+
+    // Bit for bit, not approximately: a barrier that perturbed the result would
+    // be a defect however small the perturbation.
+    assert_eq!(
+        produced, expected,
+        "synchronising around the run must not change the numbers"
+    );
+
+    // And they are still callable afterwards -- the calls are not one-shot and
+    // do not consume the binding's state.
+    binding.synchronize_inputs().unwrap();
+    binding.synchronize_outputs().unwrap();
+
+    let again = binding.run().unwrap();
+    assert_eq!(
+        again[0]
+            .try_view::<f32>()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect::<Vec<f32>>(),
+        expected,
+        "a second run after synchronising must still produce the reference"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Rebinding, clearing, and names the model does not declare
 // ---------------------------------------------------------------------------
 
