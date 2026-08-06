@@ -1,6 +1,6 @@
 # Bugs
 
-<!-- rev:009 (RFC 3339) 2026-08-06T22:49:30Z -->
+<!-- rev:010 (RFC 3339) 2026-08-06T23:02:10Z -->
 
 Known **defects** — behaviour that is wrong and should be fixed. Constraints
 accepted on purpose, or imposed by the platform, belong in `docs/ISSUES.md`.
@@ -438,7 +438,7 @@ suite's signal is now worth reading.
 
 ## BUG-005 — the ignored probes built submodule fixture paths they never canonicalized, so a deep clone made present files unopenable
 
-**Status:** RESOLVED in `HEAD` (*fix(tests): canonicalize submodule fixture paths so MAX_PATH stops hiding present files*)
+**Status:** RESOLVED in `464972e` (*fix(tests): canonicalize submodule fixture paths so MAX_PATH stops hiding present files*)
 **Area:** `onnxruntime/tests/contract_probes.rs::submodule_model`,
 `onnxruntime/tests/io_binding.rs::an_in_place_kv_cache_through_one_binding`
 **Found:** fresh-clone verification of v0.1.0
