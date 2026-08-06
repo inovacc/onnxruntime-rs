@@ -191,9 +191,14 @@ Run it. It must **fail to compile** (`ElementType` does not exist yet). Record t
 ///
 /// `Unknown` exists because ONNX Runtime adds element types over time: ORT 1.8
 /// defined 17, ORT 1.28 defines 27. The previous implementation `transmute`d the
-/// raw discriminant into an enum that lacked variants for five of them, so a
-/// model using bool, float16, complex or bfloat16 produced an invalid
-/// discriminant - undefined behaviour reachable from entirely safe code.
+/// raw discriminant into an enum carrying only 11 variants, so **16 of the 27
+/// values a 1.28 runtime can return** produced an invalid discriminant -
+/// undefined behaviour reachable from entirely safe code.
+///
+/// That is not an argument, it is a compiler verdict: re-doing the same
+/// transmute in a `const` context against the pre-fix code yields exactly 16
+/// `E0080` "it is undefined behavior to use this value" errors, for raw values
+/// 0, 9, 10, 14, 15, 16 and 17..=26.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ElementType {
