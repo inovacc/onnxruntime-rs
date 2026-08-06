@@ -11,8 +11,8 @@ use tracing::{debug, error, warn};
 use onnxruntime_sys as sys;
 
 use crate::{
+    api,
     error::{status_to_result, OrtError, Result},
-    g_ort,
     onnxruntime::custom_logger,
     session::SessionBuilder,
     LoggingLevel,
@@ -102,7 +102,7 @@ impl Environment {
 
             let cname = CString::new(name.clone()).unwrap();
 
-            let create_env_with_custom_logger = g_ort().CreateEnvWithCustomLogger.unwrap();
+            let create_env_with_custom_logger = api()?.CreateEnvWithCustomLogger.unwrap();
             let status = {
                 unsafe {
                     create_env_with_custom_logger(
@@ -173,7 +173,6 @@ impl Drop for Environment {
         //       If there is no other environment, the strong count should be two and we
         //       can properly free the sys::OrtEnv pointer.
         if Arc::strong_count(&G_ENV) == 2 {
-            let release_env = g_ort().ReleaseEnv.unwrap();
             let env_ptr: *mut sys::OrtEnv = *environment_guard.env_ptr.get_mut();
 
             debug!(
@@ -185,7 +184,15 @@ impl Drop for Environment {
             if env_ptr.is_null() {
                 error!("Environment pointer is null, not dropping!");
             } else {
-                unsafe { release_env(env_ptr) };
+                // `drop` cannot return an error; reaching here means the
+                // environment was created, so the library already loaded.
+                match api() {
+                    Ok(api) => unsafe { api.ReleaseEnv.unwrap()(env_ptr) },
+                    Err(e) => error!(
+                        "Cannot reach the ONNX Runtime API to release the environment: {}",
+                        e
+                    ),
+                }
             }
 
             environment_guard.env_ptr = AtomicPtr::new(std::ptr::null_mut());

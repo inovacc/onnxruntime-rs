@@ -16,13 +16,12 @@ use tracing::{debug, error};
 use onnxruntime_sys as sys;
 
 use crate::{
-    char_p_to_string,
+    api, char_p_to_string,
     environment::Environment,
     error::{
         assert_not_null_pointer, assert_null_pointer, status_to_result, NonMatchingDimensionsError,
         OrtApiError, OrtError, Result,
     },
-    g_ort,
     memory::MemoryInfo,
     tensor::{
         ort_owned_tensor::{OrtOwnedTensor, OrtOwnedTensorExtractor},
@@ -80,7 +79,16 @@ impl<'a> Drop for SessionBuilder<'a> {
             error!("Session options pointer is null, not dropping");
         } else {
             debug!("Dropping the session options.");
-            unsafe { g_ort().ReleaseSessionOptions.unwrap()(self.session_options_ptr) };
+            // `drop` cannot return an error. Reaching here means the options
+            // were created, which means the library loaded, so `Err` is
+            // unreachable in practice -- report it rather than panic.
+            match api() {
+                Ok(api) => unsafe { api.ReleaseSessionOptions.unwrap()(self.session_options_ptr) },
+                Err(e) => error!(
+                    "Cannot reach the ONNX Runtime API to release the session options: {}",
+                    e
+                ),
+            }
         }
     }
 }
@@ -88,7 +96,7 @@ impl<'a> Drop for SessionBuilder<'a> {
 impl<'a> SessionBuilder<'a> {
     pub(crate) fn new(env: &'a Environment) -> Result<SessionBuilder<'a>> {
         let mut session_options_ptr: *mut sys::OrtSessionOptions = std::ptr::null_mut();
-        let status = unsafe { g_ort().CreateSessionOptions.unwrap()(&mut session_options_ptr) };
+        let status = unsafe { api()?.CreateSessionOptions.unwrap()(&mut session_options_ptr) };
 
         status_to_result(status).map_err(OrtError::SessionOptions)?;
         assert_null_pointer(status, "SessionStatus")?;
@@ -109,7 +117,7 @@ impl<'a> SessionBuilder<'a> {
         // We use a u16 in the builder to cover the 16-bits positive values of a i32.
         let num_threads = num_threads as i32;
         let status =
-            unsafe { g_ort().SetIntraOpNumThreads.unwrap()(self.session_options_ptr, num_threads) };
+            unsafe { api()?.SetIntraOpNumThreads.unwrap()(self.session_options_ptr, num_threads) };
         status_to_result(status).map_err(OrtError::SessionOptions)?;
         assert_null_pointer(status, "SessionStatus")?;
         Ok(self)
@@ -121,8 +129,9 @@ impl<'a> SessionBuilder<'a> {
         opt_level: GraphOptimizationLevel,
     ) -> Result<SessionBuilder<'a>> {
         // Sets graph optimization level
+        let api = api()?;
         unsafe {
-            g_ort().SetSessionGraphOptimizationLevel.unwrap()(
+            api.SetSessionGraphOptimizationLevel.unwrap()(
                 self.session_options_ptr,
                 opt_level.into(),
             )
@@ -196,8 +205,9 @@ impl<'a> SessionBuilder<'a> {
 
         let env_ptr: *const sys::OrtEnv = self.env.env_ptr();
 
+        let api = api()?;
         let status = unsafe {
-            g_ort().CreateSession.unwrap()(
+            api.CreateSession.unwrap()(
                 env_ptr,
                 model_path.as_ptr(),
                 self.session_options_ptr,
@@ -209,7 +219,7 @@ impl<'a> SessionBuilder<'a> {
         assert_not_null_pointer(session_ptr, "Session")?;
 
         let mut allocator_ptr: *mut sys::OrtAllocator = std::ptr::null_mut();
-        let status = unsafe { g_ort().GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
+        let status = unsafe { api.GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
         status_to_result(status).map_err(OrtError::Allocator)?;
         assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(allocator_ptr, "Allocator")?;
@@ -249,10 +259,11 @@ impl<'a> SessionBuilder<'a> {
 
         let env_ptr: *const sys::OrtEnv = self.env.env_ptr();
 
+        let api = api()?;
         let status = unsafe {
             let model_data = model_bytes.as_ptr() as *const std::ffi::c_void;
             let model_data_length = model_bytes.len();
-            g_ort().CreateSessionFromArray.unwrap()(
+            api.CreateSessionFromArray.unwrap()(
                 env_ptr,
                 model_data,
                 model_data_length,
@@ -265,7 +276,7 @@ impl<'a> SessionBuilder<'a> {
         assert_not_null_pointer(session_ptr, "Session")?;
 
         let mut allocator_ptr: *mut sys::OrtAllocator = std::ptr::null_mut();
-        let status = unsafe { g_ort().GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
+        let status = unsafe { api.GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
         status_to_result(status).map_err(OrtError::Allocator)?;
         assert_null_pointer(status, "SessionStatus")?;
         assert_not_null_pointer(allocator_ptr, "Allocator")?;
@@ -361,7 +372,14 @@ impl<'a> Drop for Session<'a> {
         if self.session_ptr.is_null() {
             error!("Session pointer is null, not dropping.");
         } else {
-            unsafe { g_ort().ReleaseSession.unwrap()(self.session_ptr) };
+            // `drop` cannot return an error; see `SessionBuilder::drop`.
+            match api() {
+                Ok(api) => unsafe { api.ReleaseSession.unwrap()(self.session_ptr) },
+                Err(e) => error!(
+                    "Cannot reach the ONNX Runtime API to release the session: {}",
+                    e
+                ),
+            }
         }
         // FIXME: There is no C function to release the allocator?
 
@@ -386,6 +404,12 @@ impl<'a> Session<'a> {
         'm: 't, // 'm outlives 't (memory info outlives tensor)
         's: 'm, // 's outlives 'm (session outlives memory info)
     {
+        // Resolved up front, before any raw resource is created below: an `Err`
+        // here must not become a new early return sitting between the
+        // `into_raw()` at the top of this function and the reclaim at the
+        // bottom.
+        let api = api()?;
+
         self.validate_input_shapes(&input_arrays)?;
 
         // Build arguments to Run()
@@ -427,7 +451,7 @@ impl<'a> Session<'a> {
         let run_options_ptr: *const sys::OrtRunOptions = std::ptr::null();
 
         let status = unsafe {
-            g_ort().Run.unwrap()(
+            api.Run.unwrap()(
                 self.session_ptr,
                 run_options_ptr,
                 input_names_ptr.as_ptr(),
@@ -448,11 +472,11 @@ impl<'a> Session<'a> {
                     let mut tensor_info_ptr: *mut sys::OrtTensorTypeAndShapeInfo =
                         std::ptr::null_mut();
                     let status = unsafe {
-                        g_ort().GetTensorTypeAndShape.unwrap()(ptr, &mut tensor_info_ptr as _)
+                        api.GetTensorTypeAndShape.unwrap()(ptr, &mut tensor_info_ptr as _)
                     };
                     status_to_result(status).map_err(OrtError::GetTensorTypeAndShape)?;
                     let dims = unsafe { get_tensor_dimensions(tensor_info_ptr) };
-                    unsafe { g_ort().ReleaseTensorTypeAndShapeInfo.unwrap()(tensor_info_ptr) };
+                    unsafe { api.ReleaseTensorTypeAndShapeInfo.unwrap()(tensor_info_ptr) };
                     let dims: Vec<_> = dims?.iter().map(|&n| n as usize).collect();
 
                     let mut output_tensor_extractor =
@@ -576,15 +600,16 @@ impl<'a> Session<'a> {
 unsafe fn get_tensor_dimensions(
     tensor_info_ptr: *const sys::OrtTensorTypeAndShapeInfo,
 ) -> Result<Vec<i64>> {
+    let api = api()?;
     let mut num_dims = 0;
-    let status = g_ort().GetDimensionsCount.unwrap()(tensor_info_ptr, &mut num_dims);
+    let status = api.GetDimensionsCount.unwrap()(tensor_info_ptr, &mut num_dims);
     status_to_result(status).map_err(OrtError::GetDimensionsCount)?;
     (num_dims != 0)
         .then(|| ())
         .ok_or(OrtError::InvalidDimensions)?;
 
     let mut node_dims: Vec<i64> = vec![0; num_dims as usize];
-    let status = g_ort().GetDimensions.unwrap()(
+    let status = api.GetDimensions.unwrap()(
         tensor_info_ptr,
         node_dims.as_mut_ptr(), // FIXME: UB?
         num_dims,
@@ -600,12 +625,12 @@ mod dangerous {
     use super::*;
 
     pub(super) fn extract_inputs_count(session_ptr: *mut sys::OrtSession) -> Result<usize> {
-        let f = g_ort().SessionGetInputCount.unwrap();
+        let f = api()?.SessionGetInputCount.unwrap();
         extract_io_count(f, session_ptr)
     }
 
     pub(super) fn extract_outputs_count(session_ptr: *mut sys::OrtSession) -> Result<usize> {
-        let f = g_ort().SessionGetOutputCount.unwrap();
+        let f = api()?.SessionGetOutputCount.unwrap();
         extract_io_count(f, session_ptr)
     }
 
@@ -628,7 +653,7 @@ mod dangerous {
         allocator_ptr: *mut sys::OrtAllocator,
         i: usize,
     ) -> Result<String> {
-        let f = g_ort().SessionGetInputName.unwrap();
+        let f = api()?.SessionGetInputName.unwrap();
         extract_io_name(f, session_ptr, allocator_ptr, i)
     }
 
@@ -637,7 +662,7 @@ mod dangerous {
         allocator_ptr: *mut sys::OrtAllocator,
         i: usize,
     ) -> Result<String> {
-        let f = g_ort().SessionGetOutputName.unwrap();
+        let f = api()?.SessionGetOutputName.unwrap();
         extract_io_name(f, session_ptr, allocator_ptr, i)
     }
 
@@ -670,7 +695,7 @@ mod dangerous {
         i: usize,
     ) -> Result<Input> {
         let input_name = extract_input_name(session_ptr, allocator_ptr, i)?;
-        let f = g_ort().SessionGetInputTypeInfo.unwrap();
+        let f = api()?.SessionGetInputTypeInfo.unwrap();
         let (input_type, dimensions) = extract_io(f, session_ptr, i)?;
         Ok(Input {
             name: input_name,
@@ -685,7 +710,7 @@ mod dangerous {
         i: usize,
     ) -> Result<Output> {
         let output_name = extract_output_name(session_ptr, allocator_ptr, i)?;
-        let f = g_ort().SessionGetOutputTypeInfo.unwrap();
+        let f = api()?.SessionGetOutputTypeInfo.unwrap();
         let (output_type, dimensions) = extract_io(f, session_ptr, i)?;
         Ok(Output {
             name: output_name,
@@ -703,6 +728,10 @@ mod dangerous {
         session_ptr: *mut sys::OrtSession,
         i: usize,
     ) -> Result<(TensorElementDataType, Vec<Option<u32>>)> {
+        // Resolved before `typeinfo_ptr` exists, so an `Err` here cannot become
+        // one more early return that skips the `ReleaseTypeInfo` below.
+        let api = api()?;
+
         let mut typeinfo_ptr: *mut sys::OrtTypeInfo = std::ptr::null_mut();
 
         let status = unsafe { f(session_ptr, i, &mut typeinfo_ptr) };
@@ -710,15 +739,13 @@ mod dangerous {
         assert_not_null_pointer(typeinfo_ptr, "TypeInfo")?;
 
         let mut tensor_info_ptr: *const sys::OrtTensorTypeAndShapeInfo = std::ptr::null_mut();
-        let status = unsafe {
-            g_ort().CastTypeInfoToTensorInfo.unwrap()(typeinfo_ptr, &mut tensor_info_ptr)
-        };
+        let status =
+            unsafe { api.CastTypeInfoToTensorInfo.unwrap()(typeinfo_ptr, &mut tensor_info_ptr) };
         status_to_result(status).map_err(OrtError::CastTypeInfoToTensorInfo)?;
         assert_not_null_pointer(tensor_info_ptr, "TensorInfo")?;
 
         let mut type_sys = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED;
-        let status =
-            unsafe { g_ort().GetTensorElementType.unwrap()(tensor_info_ptr, &mut type_sys) };
+        let status = unsafe { api.GetTensorElementType.unwrap()(tensor_info_ptr, &mut type_sys) };
         status_to_result(status).map_err(OrtError::TensorElementType)?;
         (type_sys != sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED)
             .then(|| ())
@@ -734,7 +761,7 @@ mod dangerous {
         //     info!("{} : dim {}={}", i, j, node_dims[j as usize]);
         // }
 
-        unsafe { g_ort().ReleaseTypeInfo.unwrap()(typeinfo_ptr) };
+        unsafe { api.ReleaseTypeInfo.unwrap()(typeinfo_ptr) };
 
         Ok((
             io_type,

@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use onnxruntime_sys as sys;
 
-use crate::{char_p_to_string, g_ort};
+use crate::{api, char_p_to_string};
 
 /// Type alias for the `Result`
 pub type Result<T> = std::result::Result<T, OrtError>;
@@ -15,6 +15,13 @@ pub type Result<T> = std::result::Result<T, OrtError>;
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum OrtError {
+    /// The ONNX Runtime shared library could not be located, opened, or was
+    /// older than the C API version this crate requires.
+    ///
+    /// Every entry point that reaches the C API can return this, because the
+    /// library is resolved lazily on first use rather than at load time.
+    #[error("failed to load the ONNX Runtime library: {0}")]
+    Load(#[from] sys::LoadError),
     /// The C API can message to the caller using a C `char *` which needs to be converted
     /// to Rust's `String`. This operation can fail.
     #[error("Failed to construct String")]
@@ -208,7 +215,16 @@ impl From<OrtStatusWrapper> for std::result::Result<(), OrtApiError> {
         if status.0.is_null() {
             Ok(())
         } else {
-            let raw: *const i8 = unsafe { g_ort().GetErrorMessage.unwrap()(status.0) };
+            // This conversion cannot return an `OrtError`, so a load failure is
+            // reported as a message rather than as `OrtError::Load`. Holding a
+            // non-null `OrtStatus` implies the library already loaded, so this
+            // arm is unreachable in practice; it exists so that a load failure
+            // is still *reported* instead of panicked on.
+            let api = match api() {
+                Ok(api) => api,
+                Err(e) => return Err(OrtApiError::Msg(e.to_string())),
+            };
+            let raw: *const i8 = unsafe { api.GetErrorMessage.unwrap()(status.0) };
             match char_p_to_string(raw) {
                 Ok(msg) => Err(OrtApiError::Msg(msg)),
                 Err(err) => match err {
@@ -227,12 +243,4 @@ pub(crate) fn status_to_result(
 ) -> std::result::Result<(), OrtApiError> {
     let status_wrapper: OrtStatusWrapper = status.into();
     status_wrapper.into()
-}
-
-/// A wrapper around a function on OrtApi that maps the status code into [OrtApiError]
-pub(crate) unsafe fn call_ort<F>(mut f: F) -> std::result::Result<(), OrtApiError>
-where
-    F: FnMut(sys::OrtApi) -> *const sys::OrtStatus,
-{
-    status_to_result(f(g_ort()))
 }

@@ -115,10 +115,6 @@ to download.
 //! See the [`sample.rs`](https://github.com/nbigaouette/onnxruntime-rs/blob/master/onnxruntime/examples/sample.rs)
 //! example for more details.
 
-use std::sync::{atomic::AtomicPtr, Arc, Mutex};
-
-use lazy_static::lazy_static;
-
 use onnxruntime_sys as sys;
 
 // Make functions `extern "stdcall"` for Windows 32bit.
@@ -154,36 +150,18 @@ pub use error::{OrtApiError, OrtError, Result};
 // Re-export ndarray as it's part of the public API anyway
 pub use ndarray;
 
-lazy_static! {
-    // static ref G_ORT: Arc<Mutex<AtomicPtr<sys::OrtApi>>> =
-    //     Arc::new(Mutex::new(AtomicPtr::new(unsafe {
-    //         sys::OrtGetApiBase().as_ref().unwrap().GetApi.unwrap()(sys::ORT_API_VERSION)
-    //     } as *mut sys::OrtApi)));
-    static ref G_ORT_API: Arc<Mutex<AtomicPtr<sys::OrtApi>>> = {
-        // `sys::OrtGetApiBase` no longer exists as a callable symbol: Plan 1's
-        // loader resolves it dynamically and keeps it private, exposing only
-        // `sys::runtime()?.api()`. This is the minimum substitution to compile
-        // against that -- it keeps the existing `Arc<Mutex<AtomicPtr<..>>>`
-        // singleton and panic-on-failure style as-is. Replacing this whole
-        // bootstrap (and every `g_ort()` call site) with direct
-        // `sys::runtime()?.api()` calls is Task 2's job, not this one's.
-        let api: *const sys::OrtApi = sys::runtime()
-            .expect("Failed to load the ONNX Runtime dynamic library")
-            .api();
-        Arc::new(Mutex::new(AtomicPtr::new(api as *mut sys::OrtApi)))
-    };
-}
-
-fn g_ort() -> sys::OrtApi {
-    let mut api_ref = G_ORT_API
-        .lock()
-        .expect("Failed to acquire lock: another thread panicked?");
-    let api_ref_mut: &mut *mut sys::OrtApi = api_ref.get_mut();
-    let api_ptr_mut: *mut sys::OrtApi = *api_ref_mut;
-
-    assert_ne!(api_ptr_mut, std::ptr::null_mut());
-
-    unsafe { *api_ptr_mut }
+/// The ONNX Runtime API table, resolved once by `onnxruntime-sys`'s loader.
+///
+/// This borrows rather than copying: the previous implementation returned
+/// `OrtApi` **by value**, memcpy-ing 3392 bytes of function pointers on every
+/// single ORT call, behind a global mutex.
+///
+/// The library is resolved lazily on first use and cached for the life of the
+/// process, so the returned reference is `'static`. A missing or too-old
+/// runtime is *reported* here as [`OrtError::Load`] rather than panicked on --
+/// which is the whole reason `onnxruntime-sys` has a loader.
+pub(crate) fn api() -> Result<&'static sys::OrtApi> {
+    Ok(sys::runtime()?.api())
 }
 
 fn char_p_to_string(raw: *const i8) -> Result<String> {

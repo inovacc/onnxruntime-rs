@@ -8,8 +8,8 @@ use tracing::{debug, error};
 use onnxruntime_sys as sys;
 
 use crate::{
-    error::{assert_not_null_pointer, call_ort, status_to_result},
-    g_ort,
+    api,
+    error::{assert_not_null_pointer, status_to_result},
     memory::MemoryInfo,
     tensor::ndarray_tensor::NdArrayTensor,
     OrtError, Result, TensorElementDataType, TypeToTensorElementDataType,
@@ -54,6 +54,8 @@ where
         let shape_ptr: *const i64 = shape.as_ptr();
         let shape_len = array.shape().len();
 
+        let api = api()?;
+
         match T::tensor_element_data_type() {
             TensorElementDataType::Float
             | TensorElementDataType::Uint8
@@ -71,40 +73,36 @@ where
                     array.as_mut_ptr() as *mut std::ffi::c_void;
                 assert_not_null_pointer(tensor_values_ptr, "TensorValues")?;
 
-                unsafe {
-                    call_ort(|ort| {
-                        ort.CreateTensorWithDataAsOrtValue.unwrap()(
-                            memory_info.ptr,
-                            tensor_values_ptr,
-                            array.len() * std::mem::size_of::<T>(),
-                            shape_ptr,
-                            shape_len,
-                            T::tensor_element_data_type().into(),
-                            tensor_ptr_ptr,
-                        )
-                    })
-                }
-                .map_err(OrtError::CreateTensorWithData)?;
+                let status = unsafe {
+                    api.CreateTensorWithDataAsOrtValue.unwrap()(
+                        memory_info.ptr,
+                        tensor_values_ptr,
+                        array.len() * std::mem::size_of::<T>(),
+                        shape_ptr,
+                        shape_len,
+                        T::tensor_element_data_type().into(),
+                        tensor_ptr_ptr,
+                    )
+                };
+                status_to_result(status).map_err(OrtError::CreateTensorWithData)?;
                 assert_not_null_pointer(tensor_ptr, "Tensor")?;
 
                 let mut is_tensor = 0;
-                let status = unsafe { g_ort().IsTensor.unwrap()(tensor_ptr, &mut is_tensor) };
+                let status = unsafe { api.IsTensor.unwrap()(tensor_ptr, &mut is_tensor) };
                 status_to_result(status).map_err(OrtError::IsTensor)?;
             }
             TensorElementDataType::String => {
                 // create tensor without data -- data is filled in later
-                unsafe {
-                    call_ort(|ort| {
-                        ort.CreateTensorAsOrtValue.unwrap()(
-                            allocator_ptr,
-                            shape_ptr,
-                            shape_len,
-                            T::tensor_element_data_type().into(),
-                            tensor_ptr_ptr,
-                        )
-                    })
-                }
-                .map_err(OrtError::CreateTensor)?;
+                let status = unsafe {
+                    api.CreateTensorAsOrtValue.unwrap()(
+                        allocator_ptr,
+                        shape_ptr,
+                        shape_len,
+                        T::tensor_element_data_type().into(),
+                        tensor_ptr_ptr,
+                    )
+                };
+                status_to_result(status).map_err(OrtError::CreateTensor)?;
 
                 // create null-terminated copies of each string, as per `FillStringTensor` docs
                 let null_terminated_copies: Vec<ffi::CString> = array
@@ -123,16 +121,14 @@ where
                     .map(|cstring| cstring.as_ptr())
                     .collect::<Vec<_>>();
 
-                unsafe {
-                    call_ort(|ort| {
-                        ort.FillStringTensor.unwrap()(
-                            tensor_ptr,
-                            string_pointers.as_ptr(),
-                            string_pointers.len(),
-                        )
-                    })
-                }
-                .map_err(OrtError::FillStringTensor)?;
+                let status = unsafe {
+                    api.FillStringTensor.unwrap()(
+                        tensor_ptr,
+                        string_pointers.as_ptr(),
+                        string_pointers.len(),
+                    )
+                };
+                status_to_result(status).map_err(OrtError::FillStringTensor)?;
             }
         }
 
@@ -170,7 +166,15 @@ where
         if self.c_ptr.is_null() {
             error!("Null pointer, not calling free.");
         } else {
-            unsafe { g_ort().ReleaseValue.unwrap()(self.c_ptr) }
+            // `drop` cannot return an error; reaching here means the value was
+            // created, so the library already loaded.
+            match api() {
+                Ok(api) => unsafe { api.ReleaseValue.unwrap()(self.c_ptr) },
+                Err(e) => error!(
+                    "Cannot reach the ONNX Runtime API to release the tensor: {}",
+                    e
+                ),
+            }
         }
 
         self.c_ptr = std::ptr::null_mut();
@@ -263,11 +267,10 @@ mod tests {
 
     fn ort_default_allocator() -> *mut sys::OrtAllocator {
         let mut allocator_ptr: *mut sys::OrtAllocator = std::ptr::null_mut();
-        unsafe {
-            // this default non-arena allocator doesn't need to be deallocated
-            call_ort(|ort| ort.GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr))
-        }
-        .unwrap();
+        // this default non-arena allocator doesn't need to be deallocated
+        let status =
+            unsafe { api().unwrap().GetAllocatorWithDefaultOptions.unwrap()(&mut allocator_ptr) };
+        status_to_result(status).unwrap();
         allocator_ptr
     }
 }

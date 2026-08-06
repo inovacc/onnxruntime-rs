@@ -5,8 +5,9 @@ use onnxruntime_sys as sys;
 use tracing::error;
 
 use crate::{
+    api,
     error::{assert_not_null_pointer, status_to_result, OrtError, Result},
-    g_ort, AllocatorType, MemType,
+    AllocatorType, MemType,
 };
 
 #[derive(Debug)]
@@ -20,7 +21,7 @@ impl MemoryInfo {
         debug!("Creating new memory info.");
         let mut memory_info_ptr: *mut sys::OrtMemoryInfo = std::ptr::null_mut();
         let status = unsafe {
-            g_ort().CreateCpuMemoryInfo.unwrap()(
+            api()?.CreateCpuMemoryInfo.unwrap()(
                 allocator.into(),
                 memory_type.into(),
                 &mut memory_info_ptr,
@@ -42,7 +43,15 @@ impl Drop for MemoryInfo {
             error!("MemoryInfo pointer is null, not dropping.");
         } else {
             debug!("Dropping the memory information.");
-            unsafe { g_ort().ReleaseMemoryInfo.unwrap()(self.ptr) };
+            // `drop` cannot return an error; reaching here means the memory
+            // info was created, so the library already loaded.
+            match api() {
+                Ok(api) => unsafe { api.ReleaseMemoryInfo.unwrap()(self.ptr) },
+                Err(e) => error!(
+                    "Cannot reach the ONNX Runtime API to release the memory info: {}",
+                    e
+                ),
+            }
         }
 
         self.ptr = std::ptr::null_mut();

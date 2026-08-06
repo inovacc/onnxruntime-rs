@@ -3,12 +3,12 @@
 use std::{fmt::Debug, ops::Deref};
 
 use ndarray::{Array, ArrayView};
-use tracing::debug;
+use tracing::{debug, error};
 
 use onnxruntime_sys as sys;
 
 use crate::{
-    error::status_to_result, g_ort, memory::MemoryInfo, tensor::ndarray_tensor::NdArrayTensor,
+    api, error::status_to_result, memory::MemoryInfo, tensor::ndarray_tensor::NdArrayTensor,
     OrtError, Result, TypeToTensorElementDataType,
 };
 
@@ -92,8 +92,10 @@ where
 
         assert_ne!(self.tensor_ptr, std::ptr::null_mut());
 
+        let api = api()?;
+
         let mut is_tensor = 0;
-        let status = unsafe { g_ort().IsTensor.unwrap()(self.tensor_ptr, &mut is_tensor) };
+        let status = unsafe { api.IsTensor.unwrap()(self.tensor_ptr, &mut is_tensor) };
         status_to_result(status).map_err(OrtError::IsTensor)?;
         (is_tensor == 1)
             .then(|| ())
@@ -105,7 +107,7 @@ where
         let output_array_ptr_ptr_void: *mut *mut std::ffi::c_void =
             output_array_ptr_ptr as *mut *mut std::ffi::c_void;
         let status = unsafe {
-            g_ort().GetTensorMutableData.unwrap()(self.tensor_ptr, output_array_ptr_ptr_void)
+            api.GetTensorMutableData.unwrap()(self.tensor_ptr, output_array_ptr_ptr_void)
         };
         status_to_result(status).map_err(OrtError::IsTensor)?;
         assert_ne!(output_array_ptr, std::ptr::null_mut());
@@ -129,7 +131,15 @@ where
     #[tracing::instrument]
     fn drop(&mut self) {
         debug!("Dropping OrtOwnedTensor.");
-        unsafe { g_ort().ReleaseValue.unwrap()(self.tensor_ptr) }
+        // `drop` cannot return an error; reaching here means the value was
+        // produced by the runtime, so the library already loaded.
+        match api() {
+            Ok(api) => unsafe { api.ReleaseValue.unwrap()(self.tensor_ptr) },
+            Err(e) => error!(
+                "Cannot reach the ONNX Runtime API to release the tensor: {}",
+                e
+            ),
+        }
 
         self.tensor_ptr = std::ptr::null_mut();
     }
