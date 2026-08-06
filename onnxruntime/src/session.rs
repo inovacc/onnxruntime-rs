@@ -27,8 +27,7 @@ use crate::{
         ort_owned_tensor::{OrtOwnedTensor, OrtOwnedTensorExtractor},
         OrtTensor,
     },
-    AllocatorType, GraphOptimizationLevel, MemType, TensorElementDataType,
-    TypeToTensorElementDataType,
+    AllocatorType, ElementType, GraphOptimizationLevel, MemType, TypeToTensorElementDataType,
 };
 
 #[cfg(feature = "model-fetching")]
@@ -323,7 +322,7 @@ pub struct Input {
     /// Name of the input layer
     pub name: String,
     /// Type of the input layer's elements
-    pub input_type: TensorElementDataType,
+    pub input_type: ElementType,
     /// Shape of the input layer
     ///
     /// C API uses a i64 for the dimensions. We use an unsigned of the same range of the positive values.
@@ -336,7 +335,7 @@ pub struct Output {
     /// Name of the output layer
     pub name: String,
     /// Type of the output layer's elements
-    pub output_type: TensorElementDataType,
+    pub output_type: ElementType,
     /// Shape of the output layer
     ///
     /// C API uses a i64 for the dimensions. We use an unsigned of the same range of the positive values.
@@ -727,7 +726,7 @@ mod dangerous {
         ) -> *mut sys::OrtStatus },
         session_ptr: *mut sys::OrtSession,
         i: usize,
-    ) -> Result<(TensorElementDataType, Vec<Option<u32>>)> {
+    ) -> Result<(ElementType, Vec<Option<u32>>)> {
         // Resolved before `typeinfo_ptr` exists, so an `Err` here cannot become
         // one more early return that skips the `ReleaseTypeInfo` below.
         let api = api()?;
@@ -750,8 +749,13 @@ mod dangerous {
         (type_sys != sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED)
             .then(|| ())
             .ok_or(OrtError::UndefinedTensorElementType)?;
-        // This transmute should be safe since its value is read from GetTensorElementType which we must trust.
-        let io_type: TensorElementDataType = unsafe { std::mem::transmute(type_sys) };
+        // No `transmute`. The runtime reports a raw C enumerator, and ORT gains
+        // element types over time, so there is no build of this crate that can
+        // enumerate every value a future runtime might return. `ElementType`'s
+        // conversion is total: anything this build does not recognise becomes
+        // `ElementType::Unknown`, which is data rather than an invalid enum
+        // discriminant.
+        let io_type = ElementType::from(type_sys);
 
         // info!("{} : type={}", i, type_);
 

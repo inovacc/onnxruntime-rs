@@ -338,124 +338,271 @@ impl From<GraphOptimizationLevel> for sys::GraphOptimizationLevel {
     }
 }
 
-// FIXME: Use https://docs.rs/bindgen/0.54.1/bindgen/struct.Builder.html#method.rustified_enum
-// FIXME: Add tests to cover the commented out types
-/// Enum mapping ONNX Runtime's supported tensor types
-#[derive(Debug)]
-#[cfg_attr(not(windows), repr(u32))]
-#[cfg_attr(windows, repr(i32))]
-pub enum TensorElementDataType {
-    /// 32-bit floating point, equivalent to Rust's `f32`
-    Float = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT.0,
+/// The element type of a tensor, as reported by the ONNX Runtime.
+///
+/// This enum is **total** over the values the C API can report. Every value ORT
+/// 1.28 defines has its own variant, and anything else -- a type added by a
+/// newer runtime, or a value the runtime should never have produced -- is
+/// carried as [`ElementType::Unknown`] rather than being materialised as an
+/// invalid discriminant.
+///
+/// # Why `Unknown` exists
+///
+/// ONNX Runtime gains element types over time: ORT 1.8 defined 17, ORT 1.28
+/// defines 27. The previous implementation `transmute`d the raw discriminant
+/// reported by `GetTensorElementType` into an enum that had variants for only
+/// 11 of them, so loading a model whose input or output used any of the other
+/// 16 produced a value outside the enum's valid discriminants -- undefined
+/// behaviour, reachable from entirely safe code.
+///
+/// Because a *future* runtime can report a value this build has never heard of,
+/// closing that hole needs more than adding the 16 missing variants; the
+/// conversion has to stay total for values that do not exist yet. That is what
+/// `Unknown` is for, and why this enum is `#[non_exhaustive]`: adding a variant
+/// for a newly defined ORT type is not a breaking change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ElementType {
+    /// No type declared. The runtime reports this for a tensor whose element
+    /// type was never set; it is not a usable element type.
+    Undefined,
+    /// 32-bit IEEE floating point, equivalent to Rust's `f32`
+    Float,
     /// Unsigned 8-bit int, equivalent to Rust's `u8`
-    Uint8 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8.0,
+    Uint8,
     /// Signed 8-bit int, equivalent to Rust's `i8`
-    Int8 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8.0,
+    Int8,
     /// Unsigned 16-bit int, equivalent to Rust's `u16`
-    Uint16 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16.0,
+    Uint16,
     /// Signed 16-bit int, equivalent to Rust's `i16`
-    Int16 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16.0,
+    Int16,
     /// Signed 32-bit int, equivalent to Rust's `i32`
-    Int32 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32.0,
+    Int32,
     /// Signed 64-bit int, equivalent to Rust's `i64`
-    Int64 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64.0,
-    /// String, equivalent to Rust's `String`
-    String = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING.0,
-    // /// Boolean, equivalent to Rust's `bool`
-    // Bool = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL as OnnxEnumInt,
-    // /// 16-bit floating point, equivalent to Rust's `f16`
-    // Float16 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 as OnnxEnumInt,
-    /// 64-bit floating point, equivalent to Rust's `f64`
-    Double = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE.0,
+    Int64,
+    /// UTF-8 string, equivalent to Rust's `String`
+    String,
+    /// Boolean. **Not** equivalent to Rust's `bool` -- see [`TensorElement`]
+    /// for why a BOOL tensor must be read as `u8`.
+    Bool,
+    /// 16-bit IEEE floating point. Rust has no primitive for this.
+    Float16,
+    /// 64-bit IEEE floating point, equivalent to Rust's `f64`
+    Double,
     /// Unsigned 32-bit int, equivalent to Rust's `u32`
-    Uint32 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32.0,
+    Uint32,
     /// Unsigned 64-bit int, equivalent to Rust's `u64`
-    Uint64 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64.0,
-    // /// Complex 64-bit floating point, equivalent to Rust's `???`
-    // Complex64 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64 as OnnxEnumInt,
-    // /// Complex 128-bit floating point, equivalent to Rust's `???`
-    // Complex128 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128 as OnnxEnumInt,
-    // /// Brain 16-bit floating point
-    // Bfloat16 = sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 as OnnxEnumInt,
+    Uint64,
+    /// Complex number with `f32` real and imaginary components
+    Complex64,
+    /// Complex number with `f64` real and imaginary components
+    Complex128,
+    /// Brain 16-bit floating point (non-IEEE, based on IEEE754 single precision)
+    Bfloat16,
+    /// 8-bit floating point, E4M3 with finite values and NaN, no infinities
+    Float8E4M3FN,
+    /// 8-bit floating point, E4M3 with finite values, NaN and no negative zero
+    Float8E4M3FNUZ,
+    /// 8-bit floating point, E5M2
+    Float8E5M2,
+    /// 8-bit floating point, E5M2 with finite values, NaN and no negative zero
+    Float8E5M2FNUZ,
+    /// Unsigned 4-bit int; two values are packed into each byte
+    Uint4,
+    /// Signed 4-bit int; two values are packed into each byte
+    Int4,
+    /// 4-bit floating point, E2M1; two values are packed into each byte
+    Float4E2M1,
+    /// Unsigned 2-bit int; four values are packed into each byte
+    Uint2,
+    /// Signed 2-bit int; four values are packed into each byte
+    Int2,
+    /// 8-bit floating point, E8M0 (all values are powers of two)
+    Float8E8M0,
+    /// A value this build of the crate does not know, carried verbatim.
+    ///
+    /// Reaching this variant is not an error in itself: it means the runtime is
+    /// newer than this crate, or reported something outside the documented
+    /// range. Either way the value is *data*, not an invalid discriminant, and
+    /// callers can decide what to do with it.
+    Unknown(i32),
 }
 
-impl From<TensorElementDataType> for sys::ONNXTensorElementDataType {
-    fn from(val: TensorElementDataType) -> Self {
-        use TensorElementDataType::*;
-        match val {
-            Float => sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
-            Uint8 => sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
-            Int8 => sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
-            Uint16 => sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16,
-            Int16 => sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16,
-            Int32 => sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
-            Int64 => sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
-            String => sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING,
-            // Bool => {
-            //     sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL
-            // }
-            // Float16 => {
-            //     sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
-            // }
-            Double => sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
-            Uint32 => sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32,
-            Uint64 => sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
-            // Complex64 => {
-            //     sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64
-            // }
-            // Complex128 => {
-            //     sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128
-            // }
-            // Bfloat16 => {
-            //     sys::ONNXTensorElementDataType::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16
-            // }
+impl From<sys::ONNXTensorElementDataType> for ElementType {
+    /// Total conversion from the raw C enumerator.
+    ///
+    /// Deliberately written against `onnxruntime-sys`'s generated constants
+    /// rather than integer literals, so that regenerating the bindings against
+    /// a different ORT release keeps the mapping correct instead of silently
+    /// shifting it.
+    fn from(v: sys::ONNXTensorElementDataType) -> Self {
+        use sys::ONNXTensorElementDataType as S;
+        match v {
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED => Self::Undefined,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT => Self::Float,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 => Self::Uint8,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8 => Self::Int8,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16 => Self::Uint16,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16 => Self::Int16,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 => Self::Int32,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 => Self::Int64,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING => Self::String,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL => Self::Bool,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 => Self::Float16,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE => Self::Double,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32 => Self::Uint32,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64 => Self::Uint64,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64 => Self::Complex64,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128 => Self::Complex128,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16 => Self::Bfloat16,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN => Self::Float8E4M3FN,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ => Self::Float8E4M3FNUZ,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2 => Self::Float8E5M2,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ => Self::Float8E5M2FNUZ,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4 => Self::Uint4,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4 => Self::Int4,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT4E2M1 => Self::Float4E2M1,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT2 => Self::Uint2,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT2 => Self::Int2,
+            S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E8M0 => Self::Float8E8M0,
+            other => Self::Unknown(other.0),
         }
     }
 }
 
+impl From<ElementType> for sys::ONNXTensorElementDataType {
+    /// Total conversion back to the raw C enumerator.
+    ///
+    /// Round-trips: `ElementType::from(x).into() == x` for every `x`, including
+    /// values carried by [`ElementType::Unknown`].
+    fn from(val: ElementType) -> Self {
+        use sys::ONNXTensorElementDataType as S;
+        match val {
+            ElementType::Undefined => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED,
+            ElementType::Float => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,
+            ElementType::Uint8 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8,
+            ElementType::Int8 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8,
+            ElementType::Uint16 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16,
+            ElementType::Int16 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16,
+            ElementType::Int32 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32,
+            ElementType::Int64 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64,
+            ElementType::String => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING,
+            ElementType::Bool => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL,
+            ElementType::Float16 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+            ElementType::Double => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE,
+            ElementType::Uint32 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32,
+            ElementType::Uint64 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64,
+            ElementType::Complex64 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64,
+            ElementType::Complex128 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128,
+            ElementType::Bfloat16 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+            ElementType::Float8E4M3FN => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN,
+            ElementType::Float8E4M3FNUZ => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ,
+            ElementType::Float8E5M2 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2,
+            ElementType::Float8E5M2FNUZ => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ,
+            ElementType::Uint4 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4,
+            ElementType::Int4 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4,
+            ElementType::Float4E2M1 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT4E2M1,
+            ElementType::Uint2 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT2,
+            ElementType::Int2 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT2,
+            ElementType::Float8E8M0 => S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E8M0,
+            ElementType::Unknown(raw) => S(raw),
+        }
+    }
+}
+
+/// A Rust type that corresponds 1:1 to an ONNX tensor element type.
+///
+/// "1:1" is strict: implementing this trait asserts that a contiguous buffer of
+/// `Self` is *exactly* the byte representation the runtime uses for
+/// [`Self::ELEMENT_TYPE`], because that is the assumption
+/// [`OrtTensor`](tensor/ort_tensor/struct.OrtTensor.html) makes when it hands
+/// the array's memory straight to the C API.
+///
+/// # Why `bool` is deliberately not implemented
+///
+/// It is tempting to map [`ElementType::Bool`] to Rust's `bool`, and this is
+/// an explicit note not to.
+///
+/// A Rust `bool` has exactly two valid bit patterns, `0` and `1`; producing a
+/// `bool` from any other byte is *immediate undefined behaviour*, not merely a
+/// surprising value. Nothing in the ONNX Runtime C API promises that a BOOL
+/// tensor's buffer contains only those two bytes -- the guarantee would have to
+/// hold for every execution provider, every custom op, and every model file the
+/// runtime is willing to load, and no such guarantee is documented. A single
+/// stray `2` in an output buffer would make safe Rust code unsound.
+///
+/// So BOOL tensors are read as `u8`, which has no invalid bit patterns. Callers
+/// that want `bool` can convert explicitly and decide for themselves what a
+/// non-`0`/`1` byte means. **Do not add `impl TensorElement for bool`.**
+///
+/// The remaining unimplemented types are a different, milder story: `Float16`,
+/// `Bfloat16`, the FP8/FP4 formats, the sub-byte packed ints, and the complex
+/// types simply have no corresponding Rust primitive. They are representable as
+/// [`ElementType`] values -- so a model using them can be *inspected* -- but
+/// this crate cannot yet move their data.
+pub trait TensorElement: Copy + 'static {
+    /// The ONNX element type whose in-memory representation is exactly `Self`.
+    const ELEMENT_TYPE: ElementType;
+}
+
 /// Trait used to map Rust types (for example `f32`) to ONNX types (for example `Float`)
+///
+/// This is the wider of the two mappings: unlike [`TensorElement`] it also
+/// covers Rust's string types, whose data is *not* laid out the way the runtime
+/// wants it and has to be copied through `FillStringTensor` instead.
 pub trait TypeToTensorElementDataType {
     /// Return the ONNX type for a Rust type
-    fn tensor_element_data_type() -> TensorElementDataType;
+    fn tensor_element_data_type() -> ElementType;
 
     /// If the type is `String`, returns `Some` with utf8 contents, else `None`.
     fn try_utf8_bytes(&self) -> Option<&[u8]>;
 }
 
-macro_rules! impl_type_trait {
-    ($type_:ty, $variant:ident) => {
-        impl TypeToTensorElementDataType for $type_ {
-            fn tensor_element_data_type() -> TensorElementDataType {
-                // unsafe { std::mem::transmute(TensorElementDataType::$variant) }
-                TensorElementDataType::$variant
+/// Implements both element-type traits for a primitive from a single line.
+///
+/// Emitting both from one macro is deliberate: it makes it impossible for
+/// [`TensorElement::ELEMENT_TYPE`] and
+/// [`TypeToTensorElementDataType::tensor_element_data_type`] to disagree about
+/// what a given Rust type is, which is the kind of drift that would hand the
+/// runtime a buffer under the wrong type tag.
+macro_rules! impl_tensor_element {
+    ($($rust:ty => $variant:ident),* $(,)?) => {
+        $(
+            impl TensorElement for $rust {
+                const ELEMENT_TYPE: ElementType = ElementType::$variant;
             }
 
-            fn try_utf8_bytes(&self) -> Option<&[u8]> {
-                None
+            impl TypeToTensorElementDataType for $rust {
+                fn tensor_element_data_type() -> ElementType {
+                    <$rust as TensorElement>::ELEMENT_TYPE
+                }
+
+                fn try_utf8_bytes(&self) -> Option<&[u8]> {
+                    None
+                }
             }
-        }
+        )*
     };
 }
 
-impl_type_trait!(f32, Float);
-impl_type_trait!(u8, Uint8);
-impl_type_trait!(i8, Int8);
-impl_type_trait!(u16, Uint16);
-impl_type_trait!(i16, Int16);
-impl_type_trait!(i32, Int32);
-impl_type_trait!(i64, Int64);
-// impl_type_trait!(bool, Bool);
-// impl_type_trait!(f16, Float16);
-impl_type_trait!(f64, Double);
-impl_type_trait!(u32, Uint32);
-impl_type_trait!(u64, Uint64);
-// impl_type_trait!(, Complex64);
-// impl_type_trait!(, Complex128);
-// impl_type_trait!(, Bfloat16);
+// The ten Rust primitives whose representation matches an ONNX element type
+// exactly. `bool` is absent on purpose -- see `TensorElement`'s documentation.
+impl_tensor_element! {
+    f32 => Float,
+    f64 => Double,
+    i8 => Int8,
+    i16 => Int16,
+    i32 => Int32,
+    i64 => Int64,
+    u8 => Uint8,
+    u16 => Uint16,
+    u32 => Uint32,
+    u64 => Uint64,
+}
 
 /// Adapter for common Rust string types to Onnx strings.
 ///
-/// It should be easy to use both `String` and `&str` as [TensorElementDataType::String] data, but
+/// It should be easy to use both `String` and `&str` as [ElementType::String] data, but
 /// we can't define an automatic implementation for anything that implements `AsRef<str>` as it
 /// would conflict with the implementations of [TypeToTensorElementDataType] for primitive numeric
 /// types (which might implement `AsRef<str>` at some point in the future).
@@ -477,8 +624,8 @@ impl<'a> Utf8Data for &'a str {
 }
 
 impl<T: Utf8Data> TypeToTensorElementDataType for T {
-    fn tensor_element_data_type() -> TensorElementDataType {
-        TensorElementDataType::String
+    fn tensor_element_data_type() -> ElementType {
+        ElementType::String
     }
 
     fn try_utf8_bytes(&self) -> Option<&[u8]> {
@@ -543,5 +690,292 @@ mod test {
         let s = std::ffi::CString::new("foo").unwrap();
         let ptr = s.as_c_str().as_ptr();
         assert_eq!("foo", char_p_to_string(ptr).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod element_type_tests {
+    use super::*;
+
+    /// Every element type ORT 1.28 defines, paired with the raw discriminant the
+    /// C header assigns it. Transcribed from
+    /// `third_party/onnxruntime/include/onnxruntime/core/session/onnxruntime_c_api.h`
+    /// and cross-checked against `onnxruntime-sys`'s generated constants by
+    /// [`the_table_matches_the_sys_constants`].
+    const ALL: &[(i32, ElementType)] = &[
+        (0, ElementType::Undefined),
+        (1, ElementType::Float),
+        (2, ElementType::Uint8),
+        (3, ElementType::Int8),
+        (4, ElementType::Uint16),
+        (5, ElementType::Int16),
+        (6, ElementType::Int32),
+        (7, ElementType::Int64),
+        (8, ElementType::String),
+        (9, ElementType::Bool),
+        (10, ElementType::Float16),
+        (11, ElementType::Double),
+        (12, ElementType::Uint32),
+        (13, ElementType::Uint64),
+        (14, ElementType::Complex64),
+        (15, ElementType::Complex128),
+        (16, ElementType::Bfloat16),
+        (17, ElementType::Float8E4M3FN),
+        (18, ElementType::Float8E4M3FNUZ),
+        (19, ElementType::Float8E5M2),
+        (20, ElementType::Float8E5M2FNUZ),
+        (21, ElementType::Uint4),
+        (22, ElementType::Int4),
+        (23, ElementType::Float4E2M1),
+        (24, ElementType::Uint2),
+        (25, ElementType::Int2),
+        (26, ElementType::Float8E8M0),
+    ];
+
+    /// The 16 raw discriminants a 1.28 runtime can report that the pre-fix
+    /// `TensorElementDataType` had **no variant for**. Feeding any of them to
+    /// the old `transmute` at `session.rs` produced an invalid discriminant.
+    const PREVIOUSLY_UNMAPPED: &[i32] = &[
+        9, 10, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
+        // ...plus `Undefined` (0), which the old enum also had no variant for;
+        // it was only kept out of the `transmute` by an explicit guard.
+        0,
+    ];
+
+    #[test]
+    fn the_table_matches_the_sys_constants() {
+        // Anchors the hand-written table above to the generated bindings, so a
+        // regenerated `onnxruntime-sys` that renumbers anything fails here
+        // rather than silently invalidating every other test in this module.
+        use sys::ONNXTensorElementDataType as S;
+        let sys_constants = [
+            (
+                S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED,
+                ElementType::Undefined,
+            ),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, ElementType::Float),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8, ElementType::Uint8),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8, ElementType::Int8),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16, ElementType::Uint16),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16, ElementType::Int16),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32, ElementType::Int32),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64, ElementType::Int64),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING, ElementType::String),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, ElementType::Bool),
+            (
+                S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16,
+                ElementType::Float16,
+            ),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE, ElementType::Double),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32, ElementType::Uint32),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64, ElementType::Uint64),
+            (
+                S::ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64,
+                ElementType::Complex64,
+            ),
+            (
+                S::ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128,
+                ElementType::Complex128,
+            ),
+            (
+                S::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16,
+                ElementType::Bfloat16,
+            ),
+            (
+                S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN,
+                ElementType::Float8E4M3FN,
+            ),
+            (
+                S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ,
+                ElementType::Float8E4M3FNUZ,
+            ),
+            (
+                S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2,
+                ElementType::Float8E5M2,
+            ),
+            (
+                S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ,
+                ElementType::Float8E5M2FNUZ,
+            ),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4, ElementType::Uint4),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4, ElementType::Int4),
+            (
+                S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT4E2M1,
+                ElementType::Float4E2M1,
+            ),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT2, ElementType::Uint2),
+            (S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT2, ElementType::Int2),
+            (
+                S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E8M0,
+                ElementType::Float8E8M0,
+            ),
+        ];
+        assert_eq!(
+            sys_constants.len(),
+            ALL.len(),
+            "ORT 1.28 defines 27 element types; the table must cover all of them"
+        );
+        for (i, (sys_const, expected)) in sys_constants.iter().enumerate() {
+            assert_eq!(
+                (sys_const.0, *expected),
+                ALL[i],
+                "sys constant #{i} disagrees with the table"
+            );
+        }
+    }
+
+    #[test]
+    fn every_known_raw_value_maps_to_its_own_variant() {
+        for &(raw, expected) in ALL {
+            assert_eq!(
+                ElementType::from(sys::ONNXTensorElementDataType(raw)),
+                expected,
+                "raw {raw} must map to {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn known_variants_are_all_distinct() {
+        for (i, &(_, a)) in ALL.iter().enumerate() {
+            for &(_, b) in &ALL[i + 1..] {
+                assert_ne!(a, b, "two raw values collapsed onto the same variant");
+            }
+        }
+    }
+
+    /// Each of these was an INVALID DISCRIMINANT under the old `transmute`-based
+    /// conversion, because the pre-fix enum had no variant carrying that value.
+    #[test]
+    fn values_the_old_enum_could_not_represent_now_map_to_real_variants() {
+        for &raw in PREVIOUSLY_UNMAPPED {
+            let ty = ElementType::from(sys::ONNXTensorElementDataType(raw));
+            let expected = match ALL.iter().find(|(r, _)| *r == raw).map(|(_, t)| *t) {
+                Some(t) => t,
+                // Not `unwrap_or_else(|| panic!("... {raw} ..."))`: on this
+                // crate's edition a single-literal `panic!` is passed through
+                // verbatim rather than formatted, so the message would print
+                // the braces instead of the value.
+                None => panic!("raw {} is not in the known table", raw),
+            };
+            assert_eq!(ty, expected, "raw {raw} must map to {expected:?}");
+            assert_ne!(
+                ty,
+                ElementType::Unknown(raw),
+                "raw {raw} is defined by ORT 1.28 and must not fall through to Unknown"
+            );
+        }
+    }
+
+    /// A value ORT has not defined yet must be representable, not UB.
+    #[test]
+    fn a_future_element_type_is_representable() {
+        assert_eq!(
+            ElementType::from(sys::ONNXTensorElementDataType(9_999)),
+            ElementType::Unknown(9_999)
+        );
+    }
+
+    /// `GetTensorElementType` writes a C `int`; nothing in the C API constrains
+    /// it to the non-negative range, so the conversion must be total over `i32`.
+    #[test]
+    fn out_of_range_and_negative_values_are_representable() {
+        for raw in [-1_i32, 27, 100, i32::MIN, i32::MAX] {
+            assert_eq!(
+                ElementType::from(sys::ONNXTensorElementDataType(raw)),
+                ElementType::Unknown(raw),
+                "raw {raw} must be carried as Unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn conversion_round_trips_through_the_sys_newtype() {
+        for &(raw, _) in ALL {
+            let there = ElementType::from(sys::ONNXTensorElementDataType(raw));
+            let back: sys::ONNXTensorElementDataType = there.into();
+            assert_eq!(back.0, raw, "round trip lost the discriminant for {raw}");
+        }
+        for raw in [-1_i32, 27, 9_999, i32::MIN, i32::MAX] {
+            let there = ElementType::from(sys::ONNXTensorElementDataType(raw));
+            let back: sys::ONNXTensorElementDataType = there.into();
+            assert_eq!(back.0, raw, "round trip lost the raw value {raw}");
+        }
+    }
+
+    #[test]
+    fn tensor_element_consts_match_the_sys_constants() {
+        use sys::ONNXTensorElementDataType as S;
+        assert_eq!(
+            <f32 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT)
+        );
+        assert_eq!(
+            <f64 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE)
+        );
+        assert_eq!(
+            <i8 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8)
+        );
+        assert_eq!(
+            <i16 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16)
+        );
+        assert_eq!(
+            <i32 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32)
+        );
+        assert_eq!(
+            <i64 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64)
+        );
+        assert_eq!(
+            <u8 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8)
+        );
+        assert_eq!(
+            <u16 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16)
+        );
+        assert_eq!(
+            <u32 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32)
+        );
+        assert_eq!(
+            <u64 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64)
+        );
+    }
+
+    /// The two traits must not drift: whatever `TensorElement` states as the
+    /// element type is what the runtime is told when a tensor is created.
+    #[test]
+    fn the_two_traits_agree_for_every_primitive() {
+        fn check<T: TensorElement + TypeToTensorElementDataType>() {
+            assert_eq!(T::ELEMENT_TYPE, T::tensor_element_data_type());
+        }
+        check::<f32>();
+        check::<f64>();
+        check::<i8>();
+        check::<i16>();
+        check::<i32>();
+        check::<i64>();
+        check::<u8>();
+        check::<u16>();
+        check::<u32>();
+        check::<u64>();
+    }
+
+    #[test]
+    fn rust_strings_still_map_to_the_string_element_type() {
+        assert_eq!(
+            <String as TypeToTensorElementDataType>::tensor_element_data_type(),
+            ElementType::String
+        );
+        assert_eq!(
+            <&str as TypeToTensorElementDataType>::tensor_element_data_type(),
+            ElementType::String
+        );
     }
 }

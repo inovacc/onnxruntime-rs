@@ -12,7 +12,7 @@ use crate::{
     error::{assert_not_null_pointer, status_to_result},
     memory::MemoryInfo,
     tensor::ndarray_tensor::NdArrayTensor,
-    OrtError, Result, TensorElementDataType, TypeToTensorElementDataType,
+    ElementType, OrtError, Result, TypeToTensorElementDataType,
 };
 
 /// Owned tensor, backed by an [`ndarray::Array`](https://docs.rs/ndarray/latest/ndarray/type.Array.html)
@@ -57,16 +57,18 @@ where
         let api = api()?;
 
         match T::tensor_element_data_type() {
-            TensorElementDataType::Float
-            | TensorElementDataType::Uint8
-            | TensorElementDataType::Int8
-            | TensorElementDataType::Uint16
-            | TensorElementDataType::Int16
-            | TensorElementDataType::Int32
-            | TensorElementDataType::Int64
-            | TensorElementDataType::Double
-            | TensorElementDataType::Uint32
-            | TensorElementDataType::Uint64 => {
+            // Exactly the ten types `TensorElement` is implemented for; see its
+            // documentation for why `bool` is not among them.
+            ElementType::Float
+            | ElementType::Uint8
+            | ElementType::Int8
+            | ElementType::Uint16
+            | ElementType::Int16
+            | ElementType::Int32
+            | ElementType::Int64
+            | ElementType::Double
+            | ElementType::Uint32
+            | ElementType::Uint64 => {
                 // primitive data is already suitably laid out in memory; provide it to
                 // onnxruntime as is
                 let tensor_values_ptr: *mut std::ffi::c_void =
@@ -91,7 +93,7 @@ where
                 let status = unsafe { api.IsTensor.unwrap()(tensor_ptr, &mut is_tensor) };
                 status_to_result(status).map_err(OrtError::IsTensor)?;
             }
-            TensorElementDataType::String => {
+            ElementType::String => {
                 // create tensor without data -- data is filled in later
                 let status = unsafe {
                     api.CreateTensorAsOrtValue.unwrap()(
@@ -130,6 +132,11 @@ where
                 };
                 status_to_result(status).map_err(OrtError::FillStringTensor)?;
             }
+            // `ElementType` is total over everything the runtime can report, so
+            // this arm is reachable in the type system even though no `T` that
+            // implements `TypeToTensorElementDataType` currently lands here.
+            // Reporting it beats a panic or a wrong-typed buffer handed to C.
+            other => return Err(OrtError::UnsupportedElementType(other)),
         }
 
         assert_not_null_pointer(tensor_ptr, "Tensor")?;

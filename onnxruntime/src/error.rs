@@ -6,7 +6,7 @@ use thiserror::Error;
 
 use onnxruntime_sys as sys;
 
-use crate::{api, char_p_to_string};
+use crate::{api, char_p_to_string, ElementType};
 
 /// Type alias for the `Result`
 pub type Result<T> = std::result::Result<T, OrtError>;
@@ -119,6 +119,14 @@ pub enum OrtError {
     /// The runtime type was undefined
     #[error("Undefined Tensor Element Type")]
     UndefinedTensorElementType,
+    /// A tensor was asked for in an element type this crate cannot move data in
+    ///
+    /// [`ElementType`] is deliberately total over everything the runtime can
+    /// report, which is wider than the set of types with an exactly matching
+    /// Rust representation. Reaching this is a limitation, not undefined
+    /// behaviour.
+    #[error("Unsupported tensor element type: {0:?}")]
+    UnsupportedElementType(ElementType),
     /// Error occurred when checking if ONNX tensor was properly initialized
     #[error("Failed to check if tensor")]
     IsTensorCheck,
