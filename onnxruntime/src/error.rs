@@ -171,9 +171,6 @@ pub enum OrtError {
     /// Attempt to build a Rust `CString` from a null pointer
     #[error("Failed to build CString when original contains null: {0}")]
     CStringNulError(#[from] std::ffi::NulError),
-    #[error("{0} pointer should be null")]
-    /// Ort Pointer should have been null
-    PointerShouldBeNull(String),
     /// Ort pointer should not have been null
     #[error("{0} pointer should not be null")]
     PointerShouldNotBeNull(String),
@@ -631,10 +628,39 @@ impl Drop for Status {
 // dereferenced) and it never fired; it was dead code that read like a check.
 // Removed with those callers.
 
+/// Refuses a null `ptr`, naming it, and returns `Ok(())` for anything else.
+///
+/// # The message used to say the opposite of what happened
+///
+/// This returned `OrtError::PointerShouldBeNull` -- "`{0}` pointer should be
+/// null" -- on the path where a pointer *was* null and should not have been. A
+/// session that failed because ONNX Runtime handed back a null `OrtSession`
+/// reported "Session pointer should be null", sending the next reader looking
+/// for a bug in the opposite place (`docs/BUGS.md` BUG-003).
+///
+/// Only the message was ever wrong: the condition, the early return and all ten
+/// call sites were right, so nothing computed a different answer. That is also
+/// why it survived -- a wrong string on a branch no test entered costs nothing
+/// until the branch is entered for real, at which point it costs a debugging
+/// session. `error::assert_tests` now enters it.
+///
+/// `OrtError::PointerShouldBeNull` was deleted with this fix rather than left
+/// behind: it was the only reference to it in the crate, so keeping it would
+/// have left a `pub` variant a caller can match on and never reach -- the same
+/// defect `docs/BACKLOG.md` BL-013 records for
+/// `OrtError::NonMatchingDimensions`. Its sibling `assert_null_pointer`, the
+/// only thing that could ever have produced it honestly, was already deleted in
+/// Plan 2 Task 6 (see the note above this function).
+///
+/// Written as an `if` rather than the previous
+/// `(!ptr.is_null()).then(|| ()).ok_or_else(...)`: with the predicate and the
+/// error name on separate lines of one expression, the two can disagree without
+/// either line looking wrong on its own, which is exactly what happened.
 pub(crate) fn assert_not_null_pointer<T>(ptr: *const T, name: &str) -> Result<()> {
-    (!ptr.is_null())
-        .then(|| ())
-        .ok_or_else(|| OrtError::PointerShouldBeNull(name.to_owned()))
+    if ptr.is_null() {
+        return Err(OrtError::PointerShouldNotBeNull(name.to_owned()));
+    }
+    Ok(())
 }
 
 /// Turns the `OrtStatus` an `OrtApi` function returned into a `Result`, and
@@ -676,6 +702,47 @@ pub(crate) unsafe fn status_to_result(
         None => Ok(()),
         // Non-null: read code + message, then `Status`'s `Drop` releases it.
         Some(status) => Err(status.into_api_error()),
+    }
+}
+
+#[cfg(test)]
+mod assert_tests {
+    use super::*;
+
+    /// The failing path, which is the one that was wrong.
+    ///
+    /// `assert_not_null_pointer` reported `PointerShouldBeNull` -- the inverse
+    /// of the condition it had just checked -- for the whole life of the
+    /// function, across ten call sites, without a single test entering the
+    /// branch. That is the shape of the defect as much as the message is: a
+    /// diagnostic nothing exercises is a diagnostic nobody has read.
+    ///
+    /// The rendered string is compared, not just the variant, because the
+    /// variant was never the thing a reader saw. Reverting the fix turns this
+    /// into a compile error (the variant is gone); reintroducing the variant
+    /// *and* the inverted arm turns it into a failure on this line.
+    #[test]
+    fn a_null_pointer_is_reported_as_one_that_should_not_be_null() {
+        let err = assert_not_null_pointer(std::ptr::null::<sys::OrtSession>(), "Session")
+            .expect_err("a null pointer must be refused");
+
+        assert!(
+            matches!(&err, OrtError::PointerShouldNotBeNull(name) if name == "Session"),
+            "expected PointerShouldNotBeNull(\"Session\"), got {:?}",
+            err
+        );
+        assert_eq!(
+            err.to_string(),
+            "Session pointer should not be null",
+            "the message must describe what happened, not its opposite"
+        );
+    }
+
+    /// The passing path: a real address is accepted and nothing is dereferenced.
+    #[test]
+    fn a_non_null_pointer_is_accepted() {
+        let live = 0_u8;
+        assert!(assert_not_null_pointer(&raw const live, "Allocator").is_ok());
     }
 }
 
