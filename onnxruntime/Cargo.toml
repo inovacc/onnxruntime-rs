@@ -1,7 +1,7 @@
 [package]
 authors = ["Nicolas Bigaouette <nbigaouette@gmail.com>"]
 name = "onnxruntime"
-version = "0.0.14"
+version = "0.1.0"
 
 description = "Wrapper around Microsoft's ONNX Runtime"
 documentation = "https://docs.rs/onnxruntime"
@@ -33,7 +33,7 @@ name = "integration_tests"
 required-features = ["model-fetching"]
 
 [dependencies]
-onnxruntime-sys = { version = "0.0.14", path = "../onnxruntime-sys" }
+onnxruntime-sys = { version = "0.1.0", path = "../onnxruntime-sys" }
 
 lazy_static = "1.4"
 # NOTE: `ndarray` is part of this crate's PUBLIC API -- it is re-exported

@@ -1,6 +1,6 @@
 [package]
 name = "onnxruntime-sys"
-version = "0.0.14"
+version = "0.1.0"
 authors = ["Nicolas Bigaouette <nbigaouette@elementai.com>"]
 
 description = "Unsafe wrapper around Microsoft's ONNX Runtime"
