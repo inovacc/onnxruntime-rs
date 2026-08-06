@@ -1,6 +1,6 @@
 # Bugs
 
-<!-- rev:005 (RFC 3339) 2026-08-06T15:44:42Z -->
+<!-- rev:006 (RFC 3339) 2026-08-06T20:55:10Z -->
 
 Known **defects** — behaviour that is wrong and should be fixed. Constraints
 accepted on purpose, or imposed by the platform, belong in `docs/ISSUES.md`.
@@ -233,7 +233,7 @@ then whether the variant stays as public API or goes.
 
 ## BUG-004 — `sequential_environment_creation` asserts an allocator coincidence and is flaky
 
-**Status:** OPEN
+**Status:** RESOLVED in `4f9e480` (*fix(onnxruntime): assert the environment lifecycle, not an allocator coincidence*)
 **Area:** `onnxruntime/src/environment.rs:332-352`
 **Found:** Plan 3 Task T2-03 (`Value::from_vec` / `try_view_mut`), in the first
 `cargo test --workspace -- --ignored` after a `cargo clean` rebuild
@@ -286,3 +286,72 @@ Assert the property the test is actually about — that each iteration produces 
 live, non-null environment carrying the name it was built with — and drop the
 pointer-inequality bet. Holding all ten environments alive at once would also
 make the pointers genuinely distinct, if distinctness is the intended claim.
+
+---
+
+### Resolution
+
+The first half of that fix was taken. **The second half is wrong, and the
+correction is the part of this entry worth reading**: holding all ten
+environments alive does not make the pointers distinct, it makes them *identical*.
+`Environment` is a process-wide singleton — a `build()` while another
+`Environment` is alive takes the "already initialized, reusing it" branch of
+`Environment::new` and hands back the **same** pointer, which is exactly what
+`concurrent_environment_creations` pins. So no arrangement of this test can
+assert address inequality and be right; the assertion was deleted rather than
+repaired.
+
+#### How flaky it really was
+
+The entry above recorded one observed failure and six subsequent passes, which
+understates it. Running the test binary 50 times in a row on the development
+machine (`.scripts/09-G_measure_flake_before.out.txt`) failed **13 times — a 26%
+failure rate**, every one of them at `environment.rs:347` with the same address
+printed on both sides of the `assert_ne!`. A test that red-lights a quarter of
+the time is not a rare flake; it is a signal that trains a reader to re-run
+rather than look.
+
+After the fix, **200 consecutive runs pass**
+(`.scripts/11-G_measure_flake_after.out.txt`).
+
+#### What it asserts now
+
+Per iteration, the two halves of the create/destroy cycle:
+
+1. **before the build** — the singleton pointer is null and the `Arc` is
+   unreferenced, so the previous iteration's `Drop` really released it;
+2. **after the build** — non-null and referenced, and the returned `Environment`
+   reads the same pointer the singleton holds;
+3. **the name is this iteration's name.** This is the one with teeth. Only the
+   branch of `Environment::new` that actually calls `CreateEnvWithCustomLogger`
+   records the name; the reuse branch leaves the previous name in place and
+   merely warns. A `build()` that silently reused iteration *i-1*'s environment
+   would therefore report iteration *i-1*'s name here — which is the failure the
+   deleted `assert_ne!` was reaching for, spelled as something the code
+   guarantees instead of something the allocator happens to do.
+
+Plus, after the loop, that the tenth `Drop` left the singleton clear.
+
+#### Falsification
+
+Two mutations, each confirmed to turn the test red before being reverted
+(`.scripts/12-G_falsify.out.txt`):
+
+* deleting `environment_guard.env_ptr = AtomicPtr::new(...)` from
+  `Environment::drop` → *"iteration 1: the previous iteration's Drop did not
+  clear the singleton"*;
+* deleting `environment_guard.name = name` from the create branch of
+  `Environment::new` → *"iteration 0: this build reused an earlier environment
+  instead of creating one"*, `left: "uninitialized"`.
+
+Neither is reachable by the allocator, which is the point: both failures are
+about what this code does.
+
+#### Still `#[ignore]`d
+
+Deliberately, and unchanged: the bare `#[ignore]` gained a reason string but the
+test stays out of the default gate. It is a lifecycle probe over ten
+create/destroy cycles of a process-global object, and `env_is_initialized`
+already gates one cycle of the same property in the default suite. The test
+counts are therefore unchanged at 12 ignored — what changed is that the ignored
+suite's signal is now worth reading.
