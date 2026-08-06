@@ -68,7 +68,16 @@ pub enum OrtError {
     #[error("Failed to get dimensions: {0}")]
     GetDimensions(OrtApiError),
     /// Error occurred when creating CPU memory information
-    #[error("Failed to get dimensions: {0}")]
+    ///
+    /// The message used to read "Failed to get dimensions" -- a copy of
+    /// [`OrtError::GetDimensions`](Self::GetDimensions) directly above, left
+    /// behind when this variant was added next to it. A failed
+    /// `CreateCpuMemoryInfo` therefore reported a shape problem, sending the next
+    /// reader to look at a tensor's dimensions instead of at the memory
+    /// description that actually failed. Same defect class as the
+    /// `PointerShouldBeNull` inversion recorded in `docs/BUGS.md` BUG-003: only
+    /// the string was ever wrong, on a branch nothing had entered.
+    #[error("Failed to create CPU memory information: {0}")]
     CreateCpuMemoryInfo(OrtApiError),
     /// Error occurred when creating ONNX tensor
     #[error("Failed to create tensor: {0}")]
