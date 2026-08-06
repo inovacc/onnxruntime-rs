@@ -339,26 +339,112 @@ mod tests {
         assert_eq!(G_ENV.env_ptr(), std::ptr::null_mut());
     }
 
-    #[ignore]
+    /// Ten build-and-drop cycles in a row, each of which must produce a
+    /// **fresh** environment rather than a survivor of the previous one.
+    ///
+    /// # What this used to assert, and why it could not hold
+    ///
+    /// It compared `G_ENV.env_ptr()` across iterations with `assert_ne!` -- a
+    /// bet that the allocator would not hand `CreateEnvWithCustomLogger` the
+    /// block the previous iteration's `ReleaseEnv` had just returned to it.
+    /// Reusing a just-freed block of the right size is what an allocator is
+    /// *for*, so the bet lost **13 times in 50 runs** on the development machine
+    /// (`docs/BUGS.md` BUG-004, `.scripts/09-G_measure_flake_before.out.txt`);
+    /// every failure printed the same address on both sides.
+    ///
+    /// Distinctness is not a property of this code at all, and the obvious
+    /// rescue -- hold all ten environments alive at once so the allocator cannot
+    /// recycle -- *inverts* the assertion rather than saving it.
+    /// [`Environment`] is a process-wide singleton: a second `build()` while a
+    /// first is alive takes the "already initialized, reusing it" branch of
+    /// [`Environment::new`] and hands back the **same** pointer, which is
+    /// exactly what [`concurrent_environment_creations`] pins. Ten live
+    /// environments means ten equal pointers, not ten distinct ones. So no
+    /// arrangement of this test can assert address inequality and be right; the
+    /// assertion is deleted rather than repaired.
+    ///
+    /// # What it asserts instead
+    ///
+    /// The property the test's name promises, which *is* deterministic: each
+    /// cycle tears the singleton down, and the next `build()` creates a new
+    /// environment instead of quietly reusing the previous one. Three
+    /// observations per iteration say so, and the third is the one with teeth:
+    ///
+    /// 1. before the build, the singleton is null and unreferenced -- the
+    ///    previous iteration's `Drop` really released it, rather than leaking it
+    ///    or leaving a dangling pointer behind;
+    /// 2. after the build, it is non-null and referenced, and the `Environment`
+    ///    handed back reads the same pointer the singleton holds;
+    /// 3. the environment carries **this** iteration's name. Only the branch of
+    ///    [`Environment::new`] that actually calls `CreateEnvWithCustomLogger`
+    ///    records the name; the reuse branch leaves the previous name in place
+    ///    and merely warns. A `build()` that reused iteration `i - 1`'s
+    ///    environment would therefore report iteration `i - 1`'s name here --
+    ///    which is the failure the deleted `assert_ne!` was reaching for, spelled
+    ///    as something the code guarantees rather than something the allocator
+    ///    happens to do.
+    ///
+    /// Still `#[ignore]`d, as it has been since upstream: it is a lifecycle
+    /// probe over ten create/destroy cycles of a process-global object, and
+    /// `env_is_initialized` already gates one cycle of the same property in the
+    /// default suite. Run it with `cargo test -p onnxruntime --lib -- --ignored`.
+    #[ignore = "lifecycle probe over ten process-global create/destroy cycles; run with --ignored"]
     #[test]
     fn sequential_environment_creation() {
         let _concurrent_run_lock_guard = super::test_lock();
 
-        let mut prev_env_ptr = G_ENV.env_ptr();
-
         for i in 0..10 {
             let name = format!("sequential_environment_creation: {}", i);
+
+            assert!(
+                !G_ENV.is_initialized(),
+                "iteration {i}: an Environment from the previous iteration is still referenced"
+            );
+            assert_eq!(
+                G_ENV.env_ptr(),
+                std::ptr::null_mut(),
+                "iteration {i}: the previous iteration's Drop did not clear the singleton"
+            );
+
             let env = Environment::builder()
                 .with_name(name.clone())
                 .with_log_level(LoggingLevel::Warning)
                 .build()
                 .unwrap();
-            let next_env_ptr = G_ENV.env_ptr();
-            assert_ne!(next_env_ptr, prev_env_ptr);
-            prev_env_ptr = next_env_ptr;
 
-            assert_eq!(env.name(), name);
+            assert!(
+                G_ENV.is_initialized(),
+                "iteration {i}: building an Environment did not reference the singleton"
+            );
+            assert_ne!(
+                G_ENV.env_ptr(),
+                std::ptr::null_mut(),
+                "iteration {i}: the singleton is still null after a successful build"
+            );
+            assert_eq!(
+                env.env_ptr(),
+                G_ENV.env_ptr(),
+                "iteration {i}: the Environment handed back does not hold the singleton's pointer"
+            );
+
+            // The one that distinguishes "created" from "reused": the reuse
+            // branch of `Environment::new` never writes the name.
+            assert_eq!(
+                env.name(),
+                name,
+                "iteration {i}: this build reused an earlier environment instead of creating one"
+            );
         }
+
+        assert!(
+            !G_ENV.is_initialized(),
+            "the last iteration left an Environment alive"
+        );
+        assert_eq!(
+            G_ENV.env_ptr(),
+            std::ptr::null_mut(),
+            "the last iteration's Drop did not clear the singleton"
+        );
     }
 
     #[test]
