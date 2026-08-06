@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:008 (RFC 3339) 2026-08-06T18:07:18Z -->
+<!-- rev:009 (RFC 3339) 2026-08-06T20:41:38Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -93,20 +93,37 @@ consumer so far is its own test suite.
 
 ### BL-004 — `rust-version = "1.85"` is declared but never exercised
 
-**Status:** OPEN — one command settles it
+**Status:** RESOLVED — the declared floor was exercised and holds
 **Area:** `Cargo.toml:19` (`[workspace.package]`)
 **Found:** Task 5 self-review
+**Closed:** the command below, run against a clean build
 
 The workspace claims an MSRV of 1.85 (edition 2024's floor) while
-`rust-toolchain.toml` pins 1.96.0. Nothing has ever compiled this crate with
-1.85, so the claim is untested.
+`rust-toolchain.toml` pins 1.96.0. Nothing had ever compiled this crate with
+1.85, so the claim was untested.
 
 Under `resolver = "3"` this is not merely cosmetic: the resolver is
 MSRV-aware and uses `rust-version` when selecting dependency versions, so a
 wrong floor changes what gets resolved, not just what the manifest asserts.
 
-**Fix:** run `cargo +1.85 check --workspace` and either keep the field because it
-passes, raise it to the version that does, or drop the field entirely.
+**How it was settled:** `rustup toolchain list` already had `1.85.0`
+installed. `cargo clean` removed 39,791 files / 19.2 GiB first, so the
+following was a non-cached compile, not a fresh-crate-only check against
+already-built dependencies:
+
+```
+cargo +1.85.0 check --workspace --all-targets
+```
+
+exited `0`. The build compiled the full dependency graph under 1.85.0
+(`ndarray v0.17.2`, `ureq v3.3.0`, `trybuild`, `image`, `test-log`, etc. all
+show `Compiling`/`Checking`, none `Fresh`) and produced only the three
+pre-existing dead-code warnings already present on `main`
+(`download.rs:43` `ModelUrl` unused, `session.rs:374` `env` field unread,
+`tensor/ort_tensor.rs:32` `memory_info` field unread) — no MSRV-specific
+diagnostic. `rust-toolchain.toml` (1.96.0) is unchanged; it stays the pinned
+development/test toolchain, and 1.85 is confirmed as a real, exercised floor
+rather than an asserted one.
 
 ---
 
