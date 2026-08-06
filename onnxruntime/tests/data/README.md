@@ -1,6 +1,6 @@
 # Test fixtures
 
-<!-- rev:003 (RFC 3339) 2026-08-06T13:58:49Z -->
+<!-- rev:004 (RFC 3339) 2026-08-06T17:35:59Z -->
 
 Everything here is **vendored, not referenced**. The default build of this
 workspace does not need the `third_party/onnxruntime` submodule (Plan 1 made it
@@ -24,6 +24,8 @@ Upstream: <https://github.com/microsoft/onnxruntime>, pinned by the submodule at
 | `test_voice_commands/test_data_set_0/output_0.pb` | …`/test_voice_commands/test_data_set_0/output_0.pb` | 121 | `4D99993B6616C512` |
 | `abs_0d_input.onnx` | `onnxruntime/test/testdata/abs_0d_input.onnx` | 189 | `6BA6EB1E7E14E9BF` |
 | `phi35_vision_layernorm_fp16.onnx` | `onnxruntime/test/python/transformers/test_data/models/phi-3.5-v-instruct-vision-layernorm.onnx` | 459 | `E764C0AF77047582` |
+| `gpt2_past.onnx` | `onnxruntime/test/python/transformers/test_data/models/gpt2_past.onnx` | 182,687 | `17F8FE9D6E153B76` |
+| `gpt2_past_mask_one_layer.onnx` | `onnxruntime/test/testdata/transform/fusion/gpt2_past_mask_one_layer.onnx` | 10,363 | `6E714B774B978C77` |
 
 `mnist_5.jpg`, `mushroom.png` and `upsample.onnx` predate this work and belong
 to `tests/integration_tests.rs`; they are not covered by the table above.
@@ -156,3 +158,85 @@ the operator's own definition recomputed in `f32` from the same input, using the
 constants above, against ONNX Runtime's `MLFloat16` CPU kernel
 (`onnxruntime/core/providers/cpu/nn/layer_norm_impl.cc:145`-`:181`). No expected
 output is invented anywhere.
+
+### `gpt2_past.onnx` — the twelve-layer KV-cache decoder
+
+The fixture `tests/decode.rs` runs a decode loop on. A toy GPT-2 export
+(`torch-jit-export`, IR version 6, opset 11, `ai.onnx` domain only, 3 069 nodes,
+368 initializers, **no external-data initializers**), read out of the file by
+`.scripts/101-D_inspect_vendored_fixtures.py`.
+
+| | Name | Element type | Declared shape |
+|---|---|---|---|
+| input 0 | `input_ids` | `INT64` | `['batch_size', 1]` |
+| inputs 1–12 | `past_0` … `past_11` | `FLOAT` | `[2, 'batch_size', 2, 'seq_len', 2]` |
+| output 0 | `last_state` | `FLOAT` | `['batch_size', 'seq_len_plus_1', 4]` |
+| outputs 1–12 | `present_0` … `present_11` | `FLOAT` | `[2, 'batch_size', 2, 'seq_len_plus_1', 2]` |
+
+The cache axes are `[key_and_value, batch, heads, sequence, head_size]`; only the
+sequence axis moves between a step's `past_N` and its `present_N`. **Twelve
+layers is the reason this fixture was chosen** — the loop invariant is asserted
+for every one of them, and a one-layer toy could not tell a per-layer bug from a
+global one.
+
+Weight shapes that bound the legal inputs, and they bind tightly:
+
+* `wte.weight_resize` is `FLOAT [20, 4]`, so token ids must be in `0..20`.
+* `wpe.weight_resize` is `FLOAT [8, 4]`, and the graph's `Gather_31` reads it
+  with the current position as the index. **So the fixture accepts exactly eight
+  decode steps** — `past_seq_len` 0 through 8 — and refuses the ninth with
+  `Non-zero status code returned while running Gather node. Name:'Gather_31'
+  Status Message: indices element out of data bounds, idx=8 must be within the
+  inclusive range [-8,7]`. `decode::eight_steps_is_this_fixtures_ceiling` runs
+  all eight and then asserts that refusal, rather than stopping at eight and
+  looking like a loop that gave up early.
+* every layer also carries `h.N.attn.bias_resize FLOAT [1, 1, 8, 8]`, a second
+  structure capped at 8.
+
+**There is no expected-output data for it**: zero `test_data_set_*` directories
+sit beside it, counted by `.scripts/100-D_vendor_gpt2_fixtures.ps1` rather than
+assumed. `tests/decode.rs` therefore states **no expected values at all** — it
+asserts shapes, growth, carry-forward, acceptance and refusal, plus two
+comparisons of the model against itself under different inputs. The numbers in
+`last_state` and in every `present_N` are **unverified**.
+
+### `gpt2_past_mask_one_layer.onnx` — mask and position growth
+
+The second decoder in `tests/decode.rs`. One layer, but with the two inputs a
+real generation loop has to grow alongside the cache.
+
+| | Name | Element type | Declared shape |
+|---|---|---|---|
+| input 0 | `input_ids` | `INT64` | `['batch_size', 'seq_len']` |
+| input 1 | `past_0` | `FLOAT` | `[2, 'batch_size', 2, 'past_seq_len', 2]` |
+| input 2 | `attention_mask` | `FLOAT` | `['batch_size', 'past_seq_len+seq_len']` |
+| input 3 | `position_ids` | `INT64` | `['batch_size', 'seq_len']` |
+| output 0 | `present_0` | `FLOAT` | `[2, 'batch_size', 2, 'past_seq_len+seq_len', 2]` |
+| output 1 | `505` | (undeclared in the file) | — |
+
+Its `input_ids` is `['batch_size', 'seq_len']`, not `[…, 1]`, which is exactly
+why it is here: on `gpt2_past.onnx` a step can only ever add one token, so the
+invariant `present.shape[3] == past.shape[3] + new_tokens` and the constant
+`+ 1` are the same assertion. This fixture prefills **three** tokens, so they are
+not.
+
+It is a graph-fusion fixture, so it carries `com.microsoft` nodes as well as
+`ai.onnx` ones — 120 nodes, 69 initializers, no external data. Its
+`transformer.wpe.weight_resize` is `FLOAT [8, 4]` too, so it has the same
+eight-position ceiling, refused by its own `Gather_29` with the same
+`[-8,7]` bound.
+
+**The `test_data_set_0` next to it is not its own**, and that was checked rather
+than assumed: `input_0.pb` there is a `FLOAT [1, 3, 224, 224]` image tensor and
+`output_0.pb` a `FLOAT [1, 802816]`, in a directory shared by **245** `.onnx`
+files, while this model's only tensor input is `INT64` token ids.
+
+#### Why not the whisper `*_with_past` decoders
+
+They look like the obvious choice and are the wrong one. `whisper/
+hf_fp32_decoder_attention_with_past.onnx` declares `past_key_self` as
+`FLOAT [2, 2, 10, 5]` — a **static** sequence extent, not a dynamic axis — so a
+second decode step hands it `[2, 2, 11, 5]` and this crate's own input validation
+refuses it before the runtime is reached. That is the fixture being unfit for a
+decode loop, not a defect in the crate, and choosing one would have made the
+correct refusal look like a bug.
