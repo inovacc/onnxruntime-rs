@@ -36,12 +36,14 @@ Four contract questions are unresolved, and three of them gate later tasks. Answ
 
 **Files:** Create `onnxruntime/tests/contract_probes.rs` (may be `#[ignore]`d after it has served its purpose — say which you chose)
 
-- [ ] **Q1 — Does exact-shape output reuse actually hold?** `execution_frame.cc:177-189` says `shape_matched = (tensor.Shape() == *shape)` and rejects an oversized slab (`:191-209`). Verify against the DLL: bind a correctly-shaped pre-allocated output, then an oversized one, and record what each does.
-- [ ] **Q2 — Non-null slot plus a failing `Run`.** Does ORT leave, replace, or release the caller's `OrtValue`? `_Inout_updates_all_` says nothing. This decides whether pre-allocated outputs are viable through plain `Run` at all. Force a failure (wrong input shape) with a non-null output slot and observe.
-- [ ] **Q3 — Can one `OrtValue` be bound as both input and output?** True in-place cache. Nothing in the header or `IOBinding.cc` addresses it. ORT has a `past_present_share_buffer` mode (`ContribOperators.md:2656`) but it was not exercised. **If unproven, record it as unproven — do not design around it.**
-- [ ] **Q4 — What is `gpt2_past.onnx`'s real step ceiling?** A prior probe looped to 7 and stopped because the loop said `1..=7`, not because the model refused. An earlier claim about a "Gather_31 / 8-row position table" was **fabricated and refuted** — do not repeat it. Measure the real bound.
+**ANSWERED — all four MEASURED against the shipped DLL** (commits `811071f`, `7805b96`; probes in `onnxruntime/tests/contract_probes.rs`, all `#[ignore]`d).
 
-**Acceptance:** each answer is a recorded observation with the command and output. An unanswerable question is recorded as unanswered — that is a valid and useful result.
+- [x] **Q1 — exact-shape output reuse holds, and is strictly exact.** A correctly-shaped slot is written into in place, sentinels gone. Every other shape is rejected and never silently resized — including a same-element-count `[2,13]`. **Correction to this plan: there are TWO rejection sites, not one.** Static dims fail *pre-execution*; only dynamic dims reach the `execution_frame.cc:191-209` message originally cited here.
+- [x] **Q2 — a failing `Run` leaves the caller's `OrtValue` completely alone.** Measured across three failure classes: the slot is unchanged and there are **zero** `Free` calls through a caller-supplied `OrtAllocator`, with a control proving that counter does fire. **T2-04 is unblocked and keeps its planned shape** — the double free it fixes is the crate's, not ORT's. *Not covered:* OOM, EP failure, and termination — re-measure the terminate path in T2-02.
+- [x] **Q3 — aliasing WORKS; it is not unproven.** On `dmmha_self_attn.onnx` (`past_present_share_buffer=1`), one buffer serves as a genuine in-place KV cache through both plain `Run` and `IoBinding`: sentinels 256→192→128→64, exactly one position row written per step, no copy. Bounded — CPU EP only, requires a share-buffer graph, undocumented upstream.
+- [x] **Q4 — the ceiling is 8 steps.** Step 8 fails in `Gather_31`: `idx=8 must be within the inclusive range [-8,7]`. Measured with a 4096 loop bound, and confirmed independently by parsing the model: `Gather_31` indexes initializer `wpe.weight_resize FLOAT [8,4]`. **This plan previously called that explanation "fabricated and refuted" on a verifier's say-so. That was wrong** — the original claim was substantially correct, and only the *stopping condition* (a hardcoded `1..=7`) had been misattributed. What the 8-row table means semantically remains unasserted.
+
+**Acceptance:** each answer is a recorded observation with its command and output, labelled measured-from-DLL or inferred-from-source. An unanswerable question recorded as unanswered is a valid result.
 
 ---
 
@@ -194,6 +196,7 @@ Purely additive. The crate's only current use of `RunOptions` is a null literal 
   - `present_N.shape[3] == past_N.shape[3] + new_tokens`, across all 12 layers
   - the loop accepts its own output as next-step input
   - an empty past (`seq_len == 0`) is accepted at step 0
+- [ ] **The fixture is capped at 8 decode steps** (T2-00 Q4, measured): step 8 fails in `Gather_31` with `idx=8 must be within the inclusive range [-8,7]`, because `Gather_31` indexes an 8-row initializer. Bound the test at 7 steps and **assert the 8th fails with that error** — a cap that is tested is a documented limit; a cap that is merely avoided looks like a passing test that stopped early.
 - [ ] **Falsify:** perturb the feedback wiring; the shape assertion must fail.
 - [ ] Add a second test on `gpt2_past_mask_one_layer.onnx` for mask/position growth. **Do not use the whisper `*_with_past` models** — they are static-shape single-step and are correctly rejected on step 2 by `validate_inputs` (`session.rs:705-725`).
 
