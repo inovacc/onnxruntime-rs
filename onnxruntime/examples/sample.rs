@@ -63,9 +63,12 @@ fn run() -> Result<(), Error> {
 
     let outputs: Vec<OrtOwnedTensor<f32, _>> = session.run(input_tensor_values)?;
 
-    assert_eq!(outputs[0].shape(), output0_shape.as_slice());
+    // `view()` rather than auto-deref: the view borrows the tensor, so it cannot
+    // outlive it. See `OrtOwnedTensor::view`.
+    let output = outputs[0].view();
+    assert_eq!(output.shape(), output0_shape.as_slice());
     for i in 0..5 {
-        println!("Score for class [{}] =  {}", i, outputs[0][[0, i, 0, 0]]);
+        println!("Score for class [{}] =  {}", i, output[[0, i, 0, 0]]);
     }
 
     Ok(())

@@ -1,0 +1,11 @@
+error[E0505]: cannot move out of `value` because it is borrowed
+  --> tests/ui/view_outlives_value.rs:32:10
+   |
+30 |     let value = Value::from_array(ArrayView1::from(&[1.0f32, 2.0]).into_dyn()).unwrap();
+   |         ----- binding `value` declared here
+31 |     let escaped = value.try_view::<f32>().unwrap().clone();
+   |                   ----- borrow of `value` occurs here
+32 |     drop(value);
+   |          ^^^^^ move out of `value` occurs here
+33 |     let _ = escaped[[0]];
+   |             ------- borrow later used here

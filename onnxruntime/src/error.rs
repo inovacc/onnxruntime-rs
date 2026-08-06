@@ -127,6 +127,46 @@ pub enum OrtError {
     /// behaviour.
     #[error("Unsupported tensor element type: {0:?}")]
     UnsupportedElementType(ElementType),
+    /// A tensor's data was asked for as a Rust type the tensor does not hold.
+    ///
+    /// This is the runtime half of the output-type check. The requested type is
+    /// a *static* choice -- the caller writes `try_view::<f64>()` -- while what
+    /// the tensor holds is only knowable once the runtime says so, which is why
+    /// this is an `Err` and not a compile error. Before it existed, the
+    /// requested type was simply believed: asking for `f64` on a `f32` tensor
+    /// produced a view spanning twice the bytes the buffer holds.
+    #[error("Tensor element type mismatch: requested {requested:?}, tensor holds {actual:?}")]
+    TypeMismatch {
+        /// The element type implied by the Rust type the caller asked for.
+        requested: ElementType,
+        /// The element type the runtime reports for the tensor.
+        actual: ElementType,
+    },
+    /// A tensor reported a negative dimension.
+    ///
+    /// The C API's dimension type is signed, and a symbolic ("dynamic")
+    /// dimension is reported as a negative number. It must be rejected *before*
+    /// any length is computed from the shape: `GetTensorShapeElementCount`
+    /// multiplies the dimensions as `size_t`, so a single negative dimension
+    /// makes it report `usize::MAX`.
+    #[error("Tensor shape contains a negative dimension: {shape:?}")]
+    NegativeDimension {
+        /// The shape as the runtime reported it, negative entries included.
+        shape: Vec<i64>,
+    },
+    /// The runtime returned a tensor data pointer that is not aligned for the
+    /// requested element type.
+    ///
+    /// Alignment is a precondition of building a Rust reference or slice, not a
+    /// stylistic preference, and nothing in the C API promises it -- so it is
+    /// checked rather than assumed.
+    #[error("Tensor data pointer {ptr:#x} is not aligned for a {align}-byte element")]
+    MisalignedTensorData {
+        /// The address the runtime returned.
+        ptr: usize,
+        /// The alignment the requested Rust type requires.
+        align: usize,
+    },
     /// Error occurred when checking if ONNX tensor was properly initialized
     #[error("Failed to check if tensor")]
     IsTensorCheck,

@@ -143,9 +143,11 @@ pub mod error;
 mod memory;
 pub mod session;
 pub mod tensor;
+pub mod value;
 
 // Re-export
 pub use error::{OrtApiError, OrtError, Result};
+pub use value::Value;
 
 // Re-export ndarray as it's part of the public API anyway
 pub use ndarray;

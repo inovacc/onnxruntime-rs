@@ -292,7 +292,9 @@ mod download {
         > = session.run(input_tensor_values).unwrap();
 
         assert_eq!(outputs.len(), 1);
-        let output = &outputs[0];
+        // `view()` rather than auto-deref: the view borrows the tensor, so it
+        // cannot outlive it. See `OrtOwnedTensor::view`.
+        let output = outputs[0].view();
 
         // The image should have doubled in size
         assert_eq!(output.shape(), [1, 448, 448, 3]);

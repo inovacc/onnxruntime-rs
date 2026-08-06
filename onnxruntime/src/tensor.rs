@@ -20,8 +20,14 @@
 //! the [`Session::run()`](../session/struct.Session.html#method.run) method takes
 //! an `ndarray::Array` as input (taking ownership of it) and will convert it internally
 //! to a [`Tensor`](struct.Tensor.html). After inference, a [`OrtOwnedTensor`](struct.OrtOwnedTensor.html)
-//! will be returned by the method which can be derefed into its internal
-//! [`ndarray::ArrayView`](https://docs.rs/ndarray/latest/ndarray/type.ArrayView.html).
+//! will be returned by the method; call
+//! [`view()`](ort_owned_tensor::OrtOwnedTensor::view) on it to borrow its
+//! internal [`ndarray::ArrayView`](https://docs.rs/ndarray/latest/ndarray/type.ArrayView.html).
+//!
+//! **NOTE**: both types here are transitional. [`Value`](crate::Value) replaces
+//! them: it owns the buffer the runtime borrows, and hands out data only through
+//! `try_view::<T>(&self)`, which checks the element type as well as tying the
+//! view's lifetime to the borrow.
 
 pub mod ndarray_tensor;
 pub mod ort_owned_tensor;
