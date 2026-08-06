@@ -1,6 +1,6 @@
 # Bugs
 
-<!-- rev:008 (RFC 3339) 2026-08-06T22:21:12Z -->
+<!-- rev:009 (RFC 3339) 2026-08-06T22:49:30Z -->
 
 Known **defects** — behaviour that is wrong and should be fixed. Constraints
 accepted on purpose, or imposed by the platform, belong in `docs/ISSUES.md`.
@@ -433,3 +433,152 @@ create/destroy cycles of a process-global object, and `env_is_initialized`
 already gates one cycle of the same property in the default suite. The test
 counts are therefore unchanged at 12 ignored — what changed is that the ignored
 suite's signal is now worth reading.
+
+---
+
+## BUG-005 — the ignored probes built submodule fixture paths they never canonicalized, so a deep clone made present files unopenable
+
+**Status:** RESOLVED in `HEAD` (*fix(tests): canonicalize submodule fixture paths so MAX_PATH stops hiding present files*)
+**Area:** `onnxruntime/tests/contract_probes.rs::submodule_model`,
+`onnxruntime/tests/io_binding.rs::an_in_place_kv_cache_through_one_binding`
+**Found:** fresh-clone verification of v0.1.0
+(`.superpowers/sdd/fresh-clone-verification-v010.md` §3), which cloned into a
+deep-but-legal scratchpad path and got `cargo test --workspace -- --ignored`
+= exit **101**, 11 passed / 1 failed.
+
+**This is not ISS-004, and ISS-004 stays open.** ISS-004 is about files that
+never reach disk during `git submodule update --init`. This is the opposite
+case: the file is on disk, intact, at a path shorter than `MAX_PATH`, and the
+crate still cannot open it.
+
+### What was wrong
+
+```rust
+Path::new(env!("CARGO_MANIFEST_DIR"))
+    .join("../third_party/onnxruntime")   // contract_probes.rs:749
+    .join(relative)
+```
+
+Two independent defects compound here, and only the second one actually bites:
+
+1. **The `..` is never resolved.** `Path::join` is string concatenation, so the
+   `\onnxruntime\..` round-trip is carried in the value all the way to the C
+   API — 15 characters of pure detour. `io_binding.rs` built the same detour a
+   different way (`.join("..").join("third_party")...`).
+2. **Nothing canonicalizes.** The path reaches `CreateSession` as a plain
+   UTF-16 string (`session.rs:222-253`; the raw probes do the same through
+   `RawSession::open`), and ONNX Runtime opens it under Win32's ordinary rules,
+   where 260 characters is a hard refusal.
+
+What makes it a *hiding* bug rather than a merely long-path bug is that Rust
+disagrees with the C API about whether the file exists. `std::fs` rewrites long
+paths into the `\\?\` verbatim form before every syscall, so `Path::exists`
+answers **true** — every one of these probes asserts `model.exists()` first, and
+that assertion passed — and then ONNX Runtime reports:
+
+```text
+Load model from ...\onnxruntime\../third_party/onnxruntime\onnxruntime/test/
+python/transformers/test_data/models/gpt2_past.onnx failed. File doesn't exist
+```
+
+for a file that measurably does.
+
+### Blast radius — worse than the one failing test it was found by
+
+The verification saw **one** casualty, `q4_gpt2_past_step_ceiling`, because its
+relative path is the longest. The mechanism is a function of clone depth, so a
+slightly deeper clone takes more of the suite with it. Reproduced at a
+180-character workspace root (§ Reproduction below): **three** ignored tests
+fail, and one of them is
+`io_binding.rs::an_in_place_kv_cache_through_one_binding` — which
+`README.md` and `docs/ISSUES.md` both name as the **sole** evidence that
+ISS-006's aliasing half is closed.
+
+That is what makes this more than a test-hygiene defect. `BUG-004` established
+that the `#[ignore]`d suite carries evidence the five standing gates do not:
+all four T2-00 contract answers, and ISS-006's aliasing closure. A failure mode
+that silently scales with where the repo was cloned puts that evidence back to
+"read it test by test", which is the state BUG-004 was fixed to leave behind.
+
+### Reproduction, before the fix
+
+`.scripts/01-M_build_deep_repro_tree.ps1` builds a **real** workspace copy — no
+junctions or symlinks anywhere on the path, so nothing can resolve back to the
+short development location — rooted at a 180-character directory, carrying the
+two submodule fixtures the probes read. At that root:
+
+| fixture | raw path | canonical path |
+|---|---|---|
+| `gpt2_past.onnx` | **288** chars | 273 chars |
+| `dmmha_self_attn.onnx` | **266** chars | 251 chars |
+
+`.scripts/02-M_repro_pathlen_before_fix.ps1`, unmodified sources, exit **101**
+in both test binaries:
+
+```text
+test q3c_past_present_share_buffer_in_place ... FAILED
+test q4_gpt2_past_step_ceiling ... FAILED
+test an_in_place_kv_cache_through_one_binding ... FAILED
+```
+
+every one of them `code 3 ... File doesn't exist`, naming a path that
+`Path::exists` had just returned true for.
+
+### Fix
+
+Take the workspace root from the manifest directory's `.parent()` instead of
+appending `..`, then `std::fs::canonicalize` the whole path, falling back to the
+un-canonicalized value when canonicalization fails — which is exactly the
+"submodule not checked out" case every caller already reports by hand, and those
+messages should keep naming a path a human can act on.
+
+The fallback is the only branch that can still produce a long raw path, and it
+is only reachable when the file is absent, i.e. when nothing was going to open
+it anyway.
+
+### Why `canonicalize` and not just dropping the `..`
+
+Because dropping the `..` alone would not have fixed it. Measured directly
+(`.scripts/05-M_measure_canonical_form.ps1`, a standalone `rustc` probe rather
+than a claim from memory): for `gpt2_past.onnx` at the reproduction root,
+
+```text
+raw       len= 288 exists=true  ...\onnxruntime\../third_party/onnxruntime\...
+canonical len= 277 verbatim=true \\?\C:\Users\...\third_party\onnxruntime\...
+```
+
+Lexical normalisation gets the path to 273 characters — **still over 260**. What
+actually lifts the ceiling is that `std::fs::canonicalize` returns the `\\?\`
+verbatim form on Windows, and ONNX Runtime accepts it: the whole ignored suite
+passes at a location where the *canonical* path is still 13 characters past
+`MAX_PATH`. So the fix raises the limit rather than squeezing under it, which is
+also why the test was not simply relocated somewhere shallower.
+
+### Result after the fix
+
+Same tree, same 180-character root, same fixtures, only the path construction
+changed (`.scripts/04-M_verify_deep_after_fix.ps1`, sources re-synced with
+SHA-256 verified and mtimes stamped **forward** so a preserved timestamp could
+not fake a cached pass):
+
+```text
+deep workspace:  cargo test --workspace -- --ignored  ->  exit 0, 12 passed
+```
+
+and at the ordinary `D:\onnxruntime-rs` location
+(`.scripts/03-M_verify_local_after_fix.ps1`) likewise exit 0, 12 passed. The
+local run is what establishes the `\\?\` form is not itself a regression: it is
+the path ONNX Runtime now receives for these three probes at *every* clone
+depth, short ones included.
+
+### Follow-up left open, not fixed here
+
+`Session::with_model_from_file` has the same shape — it checks
+`model_filepath.exists()` through `std::fs` (which tolerates long paths) and
+then hands the caller's unmodified path to `CreateSession` (which does not).
+Any caller with a model more than 259 characters deep meets the identical
+"File doesn't exist" for a file that exists. That is a **library** behaviour
+question, not a test-path one: canonicalizing inside the public API would
+change the paths that appear in `OrtError::FileDoesNotExists` and in every
+session error message, and that is a deliberate API decision rather than a
+correction to make in passing. Recorded here rather than fixed silently.

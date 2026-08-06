@@ -65,6 +65,35 @@ fn abs_model() -> PathBuf {
     data_dir().join("abs_0d_input.onnx")
 }
 
+/// A model inside the pinned `third_party/onnxruntime` submodule.
+///
+/// Canonicalized for the reason `tests/contract_probes.rs::submodule_model`
+/// spells out and `docs/BUGS.md` BUG-005 records: the path reaches
+/// `CreateSession` as a plain UTF-16 string, which Win32 refuses at 260
+/// characters, while Rust's own `Path::exists` says `true` for the very same
+/// file because `std::fs` rewrites long paths into the `\\?\` verbatim form.
+/// Taking the workspace root from `.parent()` instead of appending `..` drops
+/// the `\onnxruntime\..` round-trip the string used to carry, and
+/// `canonicalize` returns the verbatim form, which lifts the ceiling instead of
+/// squeezing under it.
+///
+/// The un-canonicalized path is returned when `canonicalize` fails — i.e. when
+/// the submodule is not checked out — so the caller's own "run `git submodule
+/// update --init`" assertion still names a path a human can act on.
+fn submodule_model(relative: &str) -> PathBuf {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("CARGO_MANIFEST_DIR is a crate directory, so it has a parent");
+    let raw = workspace_root
+        .join("third_party")
+        .join("onnxruntime")
+        .join(relative);
+    match std::fs::canonicalize(&raw) {
+        Ok(canonical) => canonical,
+        Err(_) => raw,
+    }
+}
+
 fn environment(name: &str) -> Environment {
     Environment::builder()
         .with_name(name)
@@ -1109,14 +1138,7 @@ fn an_in_place_kv_cache_through_one_binding() {
     const HIDDEN: usize = HEADS * HEAD_SIZE;
     const CELLS: usize = HEADS * MAX_SEQ * HEAD_SIZE;
 
-    let model = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("third_party")
-        .join("onnxruntime")
-        .join("onnxruntime")
-        .join("test")
-        .join("testdata")
-        .join("dmmha_self_attn.onnx");
+    let model = submodule_model("onnxruntime/test/testdata/dmmha_self_attn.onnx");
     assert!(
         model.exists(),
         "dmmha_self_attn.onnx is missing: {}\nrun `git submodule update --init` first",

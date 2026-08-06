@@ -744,10 +744,40 @@ fn data_dir() -> PathBuf {
 ///
 /// Only reachable from `#[ignore]`d probes: `tests/data/README.md` establishes
 /// that the default `cargo test` must not need the submodule.
+///
+/// # Why this canonicalizes, and why that is not cosmetic
+///
+/// The path is handed to `CreateSession` as a plain UTF-16 string
+/// (`session.rs:222-253`, and [`RawSession::open`] below), and ONNX Runtime opens
+/// it with the Win32 API's ordinary rules — where a path of 260 characters or
+/// more is refused outright. Rust's own `std::fs` does **not** share that limit:
+/// it rewrites long paths into the `\\?\` verbatim form before every syscall, so
+/// `Path::exists` answers `true` for a file `CreateSession` then reports as
+/// "File doesn't exist" (`docs/BUGS.md` BUG-005).
+///
+/// Building the path as `CARGO_MANIFEST_DIR` + `..` + `third_party/onnxruntime`
+/// made that gap 15 characters wider than it needed to be: the `\onnxruntime\..`
+/// round-trip is carried in the string all the way to the C API, because nothing
+/// ever resolves it. So the base is taken from the manifest directory's *parent*
+/// rather than by appending `..`, and the whole path is then canonicalized —
+/// which on Windows also returns the `\\?\` form, removing the 260-character
+/// ceiling rather than merely moving the fixtures under it.
+///
+/// `canonicalize` fails when the file is not there, which is exactly the case
+/// every caller already reports by hand ("run `git submodule update --init`").
+/// The un-canonicalized path is returned in that case so those messages keep
+/// naming a path a human can act on.
 fn submodule_model(relative: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../third_party/onnxruntime")
-        .join(relative)
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("CARGO_MANIFEST_DIR is a crate directory, so it has a parent");
+    let raw = workspace_root
+        .join("third_party/onnxruntime")
+        .join(relative);
+    match std::fs::canonicalize(&raw) {
+        Ok(canonical) => canonical,
+        Err(_) => raw,
+    }
 }
 
 /// The model's declared input and output names, read through the safe API rather
