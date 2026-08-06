@@ -63,8 +63,13 @@ where
         let api = api()?;
 
         match T::tensor_element_data_type() {
-            // Exactly the ten types `TensorElement` is implemented for; see its
-            // documentation for why `bool` is not among them.
+            // Exactly the twelve types `TensorElement` is implemented for -- the
+            // ten Rust primitives plus the two 16-bit float storage newtypes
+            // `F16`/`Bf16`; see its documentation for why `bool` is not among
+            // them. Kept deliberately in step with the parallel match in
+            // `Value::from_array` (src/value.rs): they are two independent
+            // capability gates over the same set, and a set that drifts between
+            // them is a set nobody can reason about.
             ElementType::Float
             | ElementType::Uint8
             | ElementType::Int8
@@ -74,7 +79,9 @@ where
             | ElementType::Int64
             | ElementType::Double
             | ElementType::Uint32
-            | ElementType::Uint64 => {
+            | ElementType::Uint64
+            | ElementType::Float16
+            | ElementType::Bfloat16 => {
                 // primitive data is already suitably laid out in memory; provide it to
                 // onnxruntime as is
                 let tensor_values_ptr: *mut std::ffi::c_void =
@@ -91,7 +98,7 @@ where
                 // `OrtValue`. `shape_ptr`/`shape_len` describe the local `shape`
                 // vector, alive for the whole call, and its length is the rank
                 // `array` reported. The element-type tag is `T`'s own, and this
-                // arm has already narrowed `T` to the ten primitives whose Rust
+                // arm has already narrowed `T` to the twelve types whose Rust
                 // layout is the runtime's layout. `tensor_ptr_ptr` points at a
                 // local this frame owns.
                 let status = unsafe {

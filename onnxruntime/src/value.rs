@@ -267,8 +267,9 @@ impl Value {
     /// `T: Send` is required only because the owned buffer is stored as
     /// `Box<dyn Any + Send>`. Nothing here moves it across a thread; the bound
     /// exists so that the buffer is never the reason `Value` cannot become
-    /// `Send` later. All ten types [`TensorElement`] is implemented for satisfy
-    /// it.
+    /// `Send` later. All twelve types [`TensorElement`] is implemented for --
+    /// the ten primitives plus [`F16`](crate::F16) and [`Bf16`](crate::Bf16) --
+    /// satisfy it.
     ///
     /// # Errors
     ///
@@ -281,10 +282,10 @@ impl Value {
         D: Dimension,
     {
         // This match reads `T::ELEMENT_TYPE` -- the *ONNX* type -- and refuses
-        // every value outside the ten this crate can hand to C as raw bytes. It
-        // is a capability check, not a layout check: it says nothing about `T`'s
-        // Rust representation, and a `T` claiming `Float` passes it whatever its
-        // size happens to be.
+        // every value outside the twelve this crate can hand to C as raw bytes.
+        // It is a capability check, not a layout check: it says nothing about
+        // `T`'s Rust representation, and a `T` claiming `Float` passes it
+        // whatever its size happens to be.
         //
         // What makes `T::ELEMENT_TYPE` describe `T`'s bytes is a different
         // mechanism: `TensorElement` is an `unsafe trait`, and its `# Safety`
@@ -294,7 +295,10 @@ impl Value {
         //
         // Both are needed and they do different jobs: the trait's contract rules
         // out a `T` whose bytes are not the runtime's, and this match rules out
-        // an element type this crate has no code path for. `String` is the one
+        // an element type this crate has no code path for. The two really are
+        // independent, and `tests::from_array_still_rejects_an_element_type_the_crate_has_no_path_for`
+        // pins that: it builds a *sound* `TensorElement` impl for ONNX
+        // `FLOAT8E4M3FN` and this match still refuses it. `String` is the one
         // that could not be fixed by any `T`: its data is `std::string[]`, never
         // `T[]`.
         match T::ELEMENT_TYPE {
@@ -307,7 +311,13 @@ impl Value {
             | ElementType::Uint8
             | ElementType::Uint16
             | ElementType::Uint32
-            | ElementType::Uint64 => {}
+            | ElementType::Uint64
+            // The two 16-bit float types, whose Rust side is `F16`/`Bf16` rather
+            // than a primitive. Nothing else about this path changes: both are
+            // two bytes wide and the runtime borrows the buffer as opaque bytes,
+            // exactly as it does for `u16`.
+            | ElementType::Float16
+            | ElementType::Bfloat16 => {}
             other => return Err(OrtError::UnsupportedElementType(other)),
         }
 
@@ -617,6 +627,7 @@ impl Drop for Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Bf16, F16};
     use ndarray::{Array, ArrayView1, arr2, s};
 
     /// The gate for UB4.
@@ -813,5 +824,174 @@ mod tests {
         let a = value.try_view::<f32>().unwrap();
         let b = value.try_view::<f32>().unwrap();
         assert_eq!(a.as_ptr(), b.as_ptr());
+    }
+
+    // -----------------------------------------------------------------------
+    // 16-bit float storage types
+    // -----------------------------------------------------------------------
+
+    /// The bit patterns most likely to be mangled by anything that treats these
+    /// as numbers rather than as storage: both zeroes, both infinities, a
+    /// **signalling** NaN (exponent all ones, mantissa MSB clear, mantissa
+    /// non-zero), a quiet NaN, all-ones, and the largest normal.
+    ///
+    /// A signalling NaN is the interesting one. Nothing in this crate performs
+    /// an FP operation on these values -- they are moved as bytes -- but a build
+    /// that ever loaded one into an x87/SSE register and stored it back would
+    /// quieten it, turning `0x7C01` into `0x7E01`. That would be a silent data
+    /// corruption, and this fixture is what would catch it.
+    const F16_PATTERNS: [u16; 8] = [
+        0x0000, // +0.0
+        0x8000, // -0.0
+        0x7C00, // +inf
+        0xFC00, // -inf
+        0x7C01, // signalling NaN, smallest payload
+        0x7E00, // quiet NaN
+        0x7BFF, // largest normal (`kMaxValueBits`, onnxruntime_float16.h:78)
+        0xFFFF, // all ones
+    ];
+
+    /// The bfloat16 equivalents. The exponent field is eight bits wide here, so
+    /// the NaN/infinity encodings differ: `kPositiveInfinityBits = 0x7F80` and
+    /// `kMaxValueBits = 0x7F7F` (`onnxruntime_float16.h:362`, `:366`).
+    const BF16_PATTERNS: [u16; 8] = [
+        0x0000, // +0.0
+        0x8000, // -0.0
+        0x7F80, // +inf
+        0xFF80, // -inf
+        0x7F81, // signalling NaN, smallest payload
+        0x7FC1, // quiet NaN (`kPositiveQNaNBits`)
+        0x7F7F, // largest normal
+        0xFFFF, // all ones
+    ];
+
+    /// The real round trip: Rust array in, ONNX Runtime buffer, view back out,
+    /// bit-for-bit.
+    ///
+    /// This is what the unit tests in `lib.rs` cannot show. Those prove `F16`'s
+    /// *Rust* layout; this proves the runtime accepted a `FLOAT16` tensor built
+    /// from that layout, reported it as `FLOAT16`, and handed back the same
+    /// 65 536-way-arbitrary bits it was given.
+    #[test]
+    fn an_f16_tensor_round_trips_through_the_runtime_bit_for_bit() {
+        let data: Vec<F16> = F16_PATTERNS.iter().copied().map(F16::from_bits).collect();
+        let value = Value::from_array(ArrayView1::from(&data[..]).into_dyn()).unwrap();
+
+        assert_eq!(value.element_type().unwrap(), ElementType::Float16);
+        assert_eq!(value.shape().unwrap(), vec![F16_PATTERNS.len() as i64]);
+
+        let view = value.try_view::<F16>().unwrap();
+        let back: Vec<u16> = view.iter().map(|f| f.to_bits()).collect();
+        assert_eq!(back, F16_PATTERNS.to_vec());
+    }
+
+    #[test]
+    fn a_bf16_tensor_round_trips_through_the_runtime_bit_for_bit() {
+        let data: Vec<Bf16> = BF16_PATTERNS.iter().copied().map(Bf16::from_bits).collect();
+        let value = Value::from_array(ArrayView1::from(&data[..]).into_dyn()).unwrap();
+
+        assert_eq!(value.element_type().unwrap(), ElementType::Bfloat16);
+        assert_eq!(value.shape().unwrap(), vec![BF16_PATTERNS.len() as i64]);
+
+        let view = value.try_view::<Bf16>().unwrap();
+        let back: Vec<u16> = view.iter().map(|f| f.to_bits()).collect();
+        assert_eq!(back, BF16_PATTERNS.to_vec());
+    }
+
+    /// The three two-byte types must not be interchangeable.
+    ///
+    /// `F16`, `Bf16` and `u16` all have size 2 and alignment 2, so every
+    /// *layout* check in `try_view` passes for all three. Only the element-type
+    /// gate keeps them apart -- and a FLOAT16 tensor read as BFLOAT16 would be
+    /// silently wrong numbers rather than a crash, which is the failure mode
+    /// that survives testing.
+    #[test]
+    fn a_float16_tensor_is_not_viewable_as_bfloat16_or_u16() {
+        let data = [F16::from_bits(0x3C00)]; // 1.0
+        let value = Value::from_array(ArrayView1::from(&data[..]).into_dyn()).unwrap();
+
+        match value.try_view::<Bf16>() {
+            Err(OrtError::TypeMismatch { requested, actual }) => {
+                assert_eq!(requested, ElementType::Bfloat16);
+                assert_eq!(actual, ElementType::Float16);
+            }
+            other => panic!("expected a TypeMismatch, got {:?}", other.map(|_| "Ok")),
+        }
+        assert!(matches!(
+            value.try_view::<u16>(),
+            Err(OrtError::TypeMismatch { .. })
+        ));
+        assert!(value.try_view::<F16>().is_ok());
+    }
+
+    /// A rank-2 `F16` tensor, to show the width is applied per element rather
+    /// than only in the one-dimensional case.
+    #[test]
+    fn a_two_dimensional_f16_tensor_keeps_its_shape_and_values() {
+        let a = Array::from_shape_vec(
+            (2, 3),
+            (0..6_u16).map(|i| F16::from_bits(0x3C00 + i)).collect(),
+        )
+        .unwrap();
+        let value = Value::from_array(a.view().into_dyn()).unwrap();
+
+        assert_eq!(value.shape().unwrap(), vec![2, 3]);
+        let view = value.try_view::<F16>().unwrap();
+        assert_eq!(view.shape(), &[2, 3]);
+        assert_eq!(view[[0, 0]].to_bits(), 0x3C00);
+        assert_eq!(view[[1, 2]].to_bits(), 0x3C05);
+    }
+
+    // -----------------------------------------------------------------------
+    // The capability gate still rejects
+    // -----------------------------------------------------------------------
+
+    /// Storage for ONNX `FLOAT8E4M3FN`, laid out exactly as ORT's
+    /// `Ort::Float8E4M3FN_t` -- a struct holding one `uint8_t value`
+    /// (`onnxruntime_cxx_api.h:558`) whose size the header asserts equals
+    /// `sizeof(uint8_t)` (`:567`).
+    ///
+    /// It exists **only** to prove that a sound `TensorElement` impl is still not
+    /// enough. Widening `from_array`'s match for FLOAT16/BFLOAT16 must not
+    /// accidentally widen it for everything else, and before this test nothing
+    /// in the suite exercised the `UnsupportedElementType` arm at all.
+    #[derive(Clone, Copy, Debug)]
+    #[repr(transparent)]
+    struct Fp8E4M3(u8);
+
+    // SAFETY: this is a genuine `TensorElement` impl, not a straw man -- if it
+    // were unsound the test below would prove nothing about the *capability*
+    // gate, only about the trait.
+    //  * Same size. `Fp8E4M3` is `#[repr(transparent)]` over `u8`, so it is one
+    //    byte, which is what ORT's `Float8E4M3FN_t` is: one `uint8_t value`
+    //    (`onnxruntime_cxx_api.h:558`), asserted `sizeof(...) == sizeof(uint8_t)`
+    //    at `:567`.
+    //  * Same alignment. `align_of::<u8>()` is 1, the weakest alignment there
+    //    is, so no buffer the runtime can hand back is misaligned for it.
+    //  * Every bit pattern valid. `u8` has no niche and no invalid pattern, and
+    //    `Fp8E4M3` adds no invariant of its own -- its field is private to this
+    //    module and never read as anything but bytes.
+    unsafe impl TensorElement for Fp8E4M3 {
+        const ELEMENT_TYPE: ElementType = ElementType::Float8E4M3FN;
+    }
+
+    /// The gate is a *capability* check, and it must still say no.
+    ///
+    /// `Fp8E4M3` satisfies every clause of the `unsafe` [`TensorElement`]
+    /// contract (see the SAFETY comment above), so nothing about layout would
+    /// stop it. What stops it is that this crate has no code path for FP8, and
+    /// the match in [`Value::from_array`] is what says so. Asserting the specific
+    /// error rather than "some error" is what pins it: delete the arm and the
+    /// call would succeed, handing the runtime a byte buffer under an FP8 tag.
+    #[test]
+    fn from_array_still_rejects_an_element_type_the_crate_has_no_path_for() {
+        let data = [Fp8E4M3(0x00), Fp8E4M3(0x7F)];
+        match Value::from_array(ArrayView1::from(&data[..]).into_dyn()) {
+            Err(OrtError::UnsupportedElementType(ElementType::Float8E4M3FN)) => {}
+            other => panic!(
+                "FLOAT8E4M3FN has no code path in this crate and must be refused, got {:?}",
+                other.map(|_| "Ok")
+            ),
+        }
     }
 }

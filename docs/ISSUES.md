@@ -1,6 +1,6 @@
 # Issues
 
-<!-- rev:008 (RFC 3339) 2026-08-06T08:38:55Z -->
+<!-- rev:009 (RFC 3339) 2026-08-06T13:02:57Z -->
 
 Known **limitations** — constraints accepted on purpose or imposed by the
 platform. Defects that should simply be fixed belong in `docs/BUGS.md`.
@@ -251,16 +251,34 @@ execution provider, every custom op and every model file the runtime will load.
 `try_view::<u8>()` reads such a tensor faithfully and the caller decides what a
 stray `2` means. **This is not a candidate for a later relaxation.**
 
-### `Float16`, `Bfloat16`, the FP8/FP4 formats, the sub-byte packed ints, the complex types and `String` cannot be moved
+### The FP8/FP4 formats, the sub-byte packed ints, the complex types and `String` cannot be moved
 
 These are representable as `ElementType` values, so a model that uses them can
 be *inspected* — `Session::inputs`, `Session::outputs` and `Value::element_type`
 all report them. What the crate cannot do is move their data: there is no Rust
-primitive with the matching representation, so no sound `TensorElement` impl
-exists for them. `Value::from_array` returns
+primitive with the matching representation and no newtype for them here, so no
+`TensorElement` impl exists. `Value::from_array` returns
 `OrtError::UnsupportedElementType`, and `Value::try_view` cannot be called for
 them at all. Milder than the `bool` case: a future release could add newtype
-element types.
+element types, as Plan 3 T2-01 did for the two 16-bit float types below.
+
+Note that a newtype alone would not be enough. `Value::from_array` carries an
+independent *capability* match over `ElementType`, and it refuses anything this
+crate has no code path for however sound the `TensorElement` impl is — pinned by
+`value::tests::from_array_still_rejects_an_element_type_the_crate_has_no_path_for`,
+which builds a genuinely sound impl for `FLOAT8E4M3FN` and watches it be refused.
+
+### `Float16` and `Bfloat16` are storage-only: no arithmetic, and no `f32` conversion
+
+Since Plan 3 T2-01 these two *can* be moved, through the `#[repr(transparent)]`
+newtypes `F16` and `Bf16` (over `u16`, which is exactly what ONNX Runtime's
+`Float16_t`/`BFloat16_t` are). What they carry is bits, not numbers: the whole
+API is `from_bits`/`to_bits`, and there is deliberately no `From<f32>`, no
+arithmetic and no ordering, because ONNX Runtime does the maths and a
+half-precision numeric implementation here would be a second unverified surface.
+
+A caller who needs to *read* a FLOAT16 result as an `f32` therefore has to do the
+decode itself today. Tracked as `docs/BACKLOG.md` **BL-019**.
 
 ### String tensors cannot be built through `Value`
 

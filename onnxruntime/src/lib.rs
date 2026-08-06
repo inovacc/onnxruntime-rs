@@ -584,11 +584,22 @@ impl From<ElementType> for sys::ONNXTensorElementDataType {
 /// that want `bool` can convert explicitly and decide for themselves what a
 /// non-`0`/`1` byte means. **Do not add `impl TensorElement for bool`.**
 ///
-/// The remaining unimplemented types are a different, milder story: `Float16`,
-/// `Bfloat16`, the FP8/FP4 formats, the sub-byte packed ints, and the complex
-/// types simply have no corresponding Rust primitive. They are representable as
+/// # The types with no Rust primitive
+///
+/// `Float16` and `Bfloat16` have no Rust primitive either, but that is a much
+/// milder problem than `bool`'s: it is a *missing* type rather than a *wrong*
+/// one. Both are supplied here as `#[repr(transparent)]` storage newtypes over
+/// `u16` -- [`F16`] and [`Bf16`] -- which is exactly what ONNX Runtime's own
+/// `Float16_t` and `BFloat16_t` are.
+///
+/// The remaining unimplemented types are the FP8/FP4 formats, the sub-byte
+/// packed ints, and the complex types. They are representable as
 /// [`ElementType`] values -- so a model using them can be *inspected* -- but
-/// this crate cannot yet move their data.
+/// this crate cannot yet move their data. Note that a newtype for one of them
+/// would still not be enough on its own: [`Value::from_array`] carries an
+/// independent capability match, and an element type this crate has no code path
+/// for is refused there with [`OrtError::UnsupportedElementType`] however sound
+/// its `TensorElement` impl is.
 ///
 /// # Safety
 ///
@@ -614,6 +625,10 @@ impl From<ElementType> for sys::ONNXTensorElementDataType {
 ///   providers and custom ops; nothing validates them against Rust's notion of
 ///   a valid value. This is why `bool` is not implemented (see above), and why
 ///   a type with a niche, a `NonZero*`, an enum, or a `char` must not be.
+///   `tests/ui/f16_niche_wrapper.rs` is the worked example: a
+///   `#[repr(transparent)] struct Bad(NonZeroU16)` claiming `Float16` has the
+///   right size *and* the right alignment, and is undefined behaviour on the
+///   first `+0.0` in the buffer.
 ///
 /// A safe wrapper is not enough: a `#[repr(C)] struct Wide { a: f32, b: f32 }`
 /// claiming `ElementType::Float` passes every check `try_view` performs -- the
@@ -696,6 +711,186 @@ impl_tensor_element! {
     u16 => Uint16,
     u32 => Uint32,
     u64 => Uint64,
+}
+
+// ---------------------------------------------------------------------------
+// The two 16-bit float element types, which have no Rust primitive
+// ---------------------------------------------------------------------------
+
+/// IEEE 754 binary16 storage, byte-identical to ONNX Runtime's
+/// `Ort::Float16_t`.
+///
+/// Stable Rust has no `f16` primitive, so the ten-line table above cannot reach
+/// the element type most of the interesting models are actually stored in. This
+/// closes that gap for FLOAT16 and [`Bf16`] closes it for BFLOAT16.
+///
+/// # This is storage, not arithmetic
+///
+/// There is deliberately no `From<f32>`, no `Add`, no `PartialOrd`: ONNX Runtime
+/// does the maths, and a half-precision arithmetic implementation in this crate
+/// would be a second, unverified numeric surface that nothing here needs. The
+/// whole type is [`from_bits`](F16::from_bits) and [`to_bits`](F16::to_bits) --
+/// the sixteen bits, carried verbatim in both directions.
+///
+/// Consequently `PartialEq` compares **bit patterns, not IEEE values**: two NaNs
+/// with the same payload are equal (IEEE says they are not) and `+0.0` differs
+/// from `-0.0` (IEEE says they are equal). That is the right comparison for a
+/// storage type and the wrong one for a number; do not read it as the latter.
+///
+/// # Why a local newtype rather than `half::f16`
+///
+/// Both are sound. `half` 2.7 carries an unconditional `#[derive(FromBytes)]`,
+/// which is a genuine compiler-checked every-bit-pattern proof -- but only at
+/// `>= 2.7`; at 2.4.1 that derive sits behind a feature flag, so a `half = "2"`
+/// dependency would silently degrade this crate's soundness argument from
+/// "checked by a derive" to "`from_bits` happens to be safe". A newtype adds no
+/// transitive dependency and keeps another crate's `repr` out of an `unsafe
+/// impl` this crate is answerable for. A `half` interop feature is purely
+/// additive and can be added later without disturbing any of this.
+///
+/// # Example
+///
+/// ```
+/// # fn main() -> onnxruntime::Result<()> {
+/// use onnxruntime::{ndarray::ArrayView1, ElementType, F16, Value};
+///
+/// // 0x3C00 is 1.0 in binary16 (`kOneBits`, onnxruntime_float16.h:80).
+/// let one = F16::from_bits(0x3C00);
+/// let value = Value::from_array(ArrayView1::from(&[one]).into_dyn())?;
+///
+/// assert_eq!(value.element_type()?, ElementType::Float16);
+/// assert_eq!(value.try_view::<F16>()?[[0]].to_bits(), 0x3C00);
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct F16(u16);
+
+impl F16 {
+    /// The `F16` with exactly these bits. Total: every `u16` is a valid binary16
+    /// encoding, including every NaN payload.
+    #[must_use]
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
+    /// The sixteen bits, verbatim. Inverse of [`from_bits`](F16::from_bits).
+    #[must_use]
+    pub const fn to_bits(self) -> u16 {
+        self.0
+    }
+}
+
+/// Brain floating point (`BFLOAT16`) storage, byte-identical to ONNX Runtime's
+/// `Ort::BFloat16_t`.
+///
+/// Same shape and same rationale as [`F16`] -- read its documentation for both.
+/// The two are separate types precisely because they are *not* interchangeable:
+/// both are sixteen bits wide, so no size or alignment check can tell them
+/// apart, and the only thing that keeps a BFLOAT16 buffer from being read as
+/// binary16 (silently wrong numbers, never a crash) is that
+/// [`TensorElement::ELEMENT_TYPE`] differs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(transparent)]
+pub struct Bf16(u16);
+
+impl Bf16 {
+    /// The `Bf16` with exactly these bits. Total: every `u16` is a valid
+    /// bfloat16 encoding.
+    #[must_use]
+    pub const fn from_bits(bits: u16) -> Self {
+        Self(bits)
+    }
+
+    /// The sixteen bits, verbatim. Inverse of [`from_bits`](Bf16::from_bits).
+    #[must_use]
+    pub const fn to_bits(self) -> u16 {
+        self.0
+    }
+}
+
+// SAFETY: written by hand rather than through `impl_tensor_element!`, because
+// that macro discharges its obligation on the premise "`$rust` is a Rust
+// primitive whose representation is fixed by the language" -- and `F16` is not
+// one. The three clauses of `TensorElement`'s `# Safety` section, in order:
+//
+//  * **Same size.** `F16` is `#[repr(transparent)]` over `u16`, which the
+//    reference defines as having the same size and ABI as its single non-ZST
+//    field: two bytes. ORT's FLOAT16 element is `Ort::Float16_t`, a struct
+//    deriving from `Float16Impl<Float16_t>` whose only data member is one
+//    `uint16_t val`
+//    (third_party/onnxruntime/include/onnxruntime/core/session/onnxruntime_float16.h:83),
+//    and the header asserts `sizeof(Float16_t) == sizeof(uint16_t)`
+//    (onnxruntime_cxx_api.h:407). The runtime's *internal* storage type
+//    `onnxruntime::MLFloat16` inherits the same CRTP base
+//    (include/onnxruntime/core/common/float16.h:29), so the two sides of the C
+//    API agree. Pinned by
+//    `float16_tests::f16_is_two_bytes_with_alignment_two`.
+//
+//  * **Same alignment.** This one is INFERRED, not cited: there is no `alignof`
+//    assertion for `Float16_t` anywhere in the vendored headers (the only
+//    `alignof` in the whole include tree is about `OrtProfilingEvent`). The
+//    inference is that a C struct whose only member is a `uint16_t` has
+//    `alignof(uint16_t)`, and Rust's `u16` has the same alignment as C's
+//    `uint16_t` on every ABI the two share. It is also the mildest of the three
+//    to get wrong: `Value::try_view` compares the runtime's pointer against
+//    `align_of::<T>()` and returns `OrtError::MisalignedTensorData`
+//    (src/value.rs:571-576) rather than building a misaligned view, so a wrong
+//    answer here is a loud error and not undefined behaviour.
+//
+//  * **Every bit pattern valid.** `F16` wraps a `u16` in a private field and
+//    adds no invariant: it has no niche, and its only constructor
+//    (`F16::from_bits`) accepts every `u16`. So all 65 536 patterns are valid
+//    `F16`s -- which is exactly the set the runtime can produce, because
+//    `Float16_t::FromBits` is `constexpr`/`noexcept` and performs no validation
+//    at all (onnxruntime_cxx_api.h:307), and a FLOAT16 tensor's bytes come from
+//    model files, execution providers and custom ops that nothing checks.
+//    Pinned exhaustively by `float16_tests::every_f16_bit_pattern_round_trips`.
+unsafe impl TensorElement for F16 {
+    const ELEMENT_TYPE: ElementType = ElementType::Float16;
+}
+
+impl TypeToTensorElementDataType for F16 {
+    /// Delegates to [`TensorElement::ELEMENT_TYPE`] for the same reason
+    /// `impl_tensor_element!` emits both halves at once: two independent
+    /// spellings of "what ONNX type is this" can drift, and the drift would hand
+    /// the runtime a buffer under the wrong type tag.
+    fn tensor_element_data_type() -> ElementType {
+        <Self as TensorElement>::ELEMENT_TYPE
+    }
+
+    fn try_utf8_bytes(&self) -> Option<&[u8]> {
+        None
+    }
+}
+
+// SAFETY: the argument is `F16`'s, clause for clause, against the bfloat16 half
+// of the same headers -- `BFloat16Impl`'s only data member is one `uint16_t val`
+// (onnxruntime_float16.h:372), `sizeof(BFloat16_t) == sizeof(uint16_t)` is
+// asserted at onnxruntime_cxx_api.h:550, `BFloat16_t::FromBits` is
+// `constexpr`/`noexcept` and validation-free (onnxruntime_cxx_api.h:448), and
+// the runtime's internal `onnxruntime::BFloat16` inherits the same CRTP base
+// (include/onnxruntime/core/common/float16.h:88). `Bf16` is
+// `#[repr(transparent)]` over `u16` with a private field and no niche, so every
+// one of the 65 536 patterns the runtime can place in a BFLOAT16 buffer is a
+// valid `Bf16`. Alignment is inferred rather than cited here too, and mitigated
+// the same way (src/value.rs:571-576). Pinned
+// by `float16_tests::bf16_is_two_bytes_with_alignment_two` and
+// `float16_tests::every_bf16_bit_pattern_round_trips`.
+unsafe impl TensorElement for Bf16 {
+    const ELEMENT_TYPE: ElementType = ElementType::Bfloat16;
+}
+
+impl TypeToTensorElementDataType for Bf16 {
+    /// See [`F16`]'s impl: one source of truth, so the two traits cannot drift.
+    fn tensor_element_data_type() -> ElementType {
+        <Self as TensorElement>::ELEMENT_TYPE
+    }
+
+    fn try_utf8_bytes(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// Adapter for common Rust string types to Onnx strings.
@@ -1078,5 +1273,152 @@ mod element_type_tests {
             <&str as TypeToTensorElementDataType>::tensor_element_data_type(),
             ElementType::String
         );
+    }
+}
+
+/// Layout and contract tests for the two 16-bit storage newtypes.
+///
+/// These are the evidence behind a hand-written `unsafe impl`, so they check the
+/// three clauses of [`TensorElement`]'s `# Safety` section one at a time rather
+/// than checking "it works".
+#[cfg(test)]
+mod float16_tests {
+    use super::*;
+    use core::mem::{align_of, size_of};
+
+    // -- Clause 1 and 2: same size, same alignment ---------------------------
+
+    /// ORT's `Float16_t` is a struct holding one `uint16_t`
+    /// (`onnxruntime_float16.h:83`), and the header asserts its size equals
+    /// `sizeof(uint16_t)` (`onnxruntime_cxx_api.h:407`). `F16` must be that.
+    #[test]
+    fn f16_is_two_bytes_with_alignment_two() {
+        assert_eq!(size_of::<F16>(), 2);
+        assert_eq!(align_of::<F16>(), 2);
+    }
+
+    /// `BFloat16_t` likewise: one `uint16_t` (`onnxruntime_float16.h:372`),
+    /// size-asserted at `onnxruntime_cxx_api.h:550`.
+    #[test]
+    fn bf16_is_two_bytes_with_alignment_two() {
+        assert_eq!(size_of::<Bf16>(), 2);
+        assert_eq!(align_of::<Bf16>(), 2);
+    }
+
+    /// `#[repr(transparent)]` is what makes the two previous tests true, and it
+    /// promises the layout is `u16`'s -- not merely that it happens to be 2/2 on
+    /// this target. Stated as an equality so a target where `u16` were not
+    /// 2-byte-aligned would fail here rather than silently disagree with the
+    /// hard-coded numbers above.
+    #[test]
+    fn the_newtypes_have_exactly_u16s_layout() {
+        assert_eq!(size_of::<F16>(), size_of::<u16>());
+        assert_eq!(align_of::<F16>(), align_of::<u16>());
+        assert_eq!(size_of::<Bf16>(), size_of::<u16>());
+        assert_eq!(align_of::<Bf16>(), align_of::<u16>());
+    }
+
+    // -- Clause 3: every bit pattern valid -----------------------------------
+
+    /// The clause that carries the whole soundness argument.
+    ///
+    /// The `unsafe` [`TensorElement`] contract requires **every** bit pattern the
+    /// runtime can place in a FLOAT16 buffer to be a valid `F16`. ORT's
+    /// `Float16Impl` is a bare `uint16_t val` (`onnxruntime_float16.h:83`) and
+    /// `Float16_t::FromBits` is `constexpr`, `noexcept` and does no validation
+    /// whatsoever (`onnxruntime_cxx_api.h:307`) -- so all 65 536 patterns are
+    /// producible, including every NaN payload and every trap-representation-free
+    /// bit soup a model file can carry.
+    ///
+    /// All 65 536, not a sample: the contract says *every*, and a sampled test
+    /// would be evidence for a weaker claim than the one the `unsafe impl` makes.
+    #[test]
+    fn every_f16_bit_pattern_round_trips() {
+        for bits in 0u16..=u16::MAX {
+            assert_eq!(
+                F16::from_bits(bits).to_bits(),
+                bits,
+                "F16 lost bit pattern {bits:#06x}"
+            );
+        }
+    }
+
+    /// Same argument for bfloat16: `BFloat16Impl` is a bare `uint16_t val`
+    /// (`onnxruntime_float16.h:372`) and `BFloat16_t::FromBits` is total
+    /// (`onnxruntime_cxx_api.h:448`).
+    #[test]
+    fn every_bf16_bit_pattern_round_trips() {
+        for bits in 0u16..=u16::MAX {
+            assert_eq!(
+                Bf16::from_bits(bits).to_bits(),
+                bits,
+                "Bf16 lost bit pattern {bits:#06x}"
+            );
+        }
+    }
+
+    /// `from_bits` is the *only* constructor, so no bit pattern is reachable
+    /// through some other door that skips the round trip above. `Default` is the
+    /// one other way to get an `F16`, and it must be an ordinary pattern
+    /// (`+0.0`), not a sentinel.
+    #[test]
+    fn the_default_is_positive_zero() {
+        assert_eq!(F16::default().to_bits(), 0);
+        assert_eq!(Bf16::default().to_bits(), 0);
+    }
+
+    // -- The element-type claims themselves ----------------------------------
+
+    #[test]
+    fn the_newtypes_name_the_element_types_the_sys_constants_name() {
+        use sys::ONNXTensorElementDataType as S;
+        assert_eq!(
+            <F16 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16)
+        );
+        assert_eq!(
+            <Bf16 as TensorElement>::ELEMENT_TYPE,
+            ElementType::from(S::ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16)
+        );
+    }
+
+    /// The two traits must not drift for a hand-written pair either -- that is
+    /// the exact drift the `impl_tensor_element!` macro exists to prevent for the
+    /// ten primitives, and these two do not go through it.
+    #[test]
+    fn the_two_traits_agree_for_the_newtypes() {
+        assert_eq!(
+            <F16 as TensorElement>::ELEMENT_TYPE,
+            <F16 as TypeToTensorElementDataType>::tensor_element_data_type()
+        );
+        assert_eq!(
+            <Bf16 as TensorElement>::ELEMENT_TYPE,
+            <Bf16 as TypeToTensorElementDataType>::tensor_element_data_type()
+        );
+    }
+
+    /// `F16`, `Bf16` and `u16` are all two bytes wide, so nothing about *size*
+    /// keeps them apart. What keeps them apart is `ELEMENT_TYPE`, which is what
+    /// `try_view`'s gate compares -- so it must differ for all three.
+    #[test]
+    fn the_three_two_byte_types_are_distinguishable_by_element_type() {
+        let f16 = <F16 as TensorElement>::ELEMENT_TYPE;
+        let bf16 = <Bf16 as TensorElement>::ELEMENT_TYPE;
+        let u16_ = <u16 as TensorElement>::ELEMENT_TYPE;
+        assert_ne!(f16, bf16);
+        assert_ne!(f16, u16_);
+        assert_ne!(bf16, u16_);
+    }
+
+    /// Equality is over the bits, not over IEEE semantics: two NaNs with the
+    /// same payload compare equal (IEEE says no) and `+0.0`/`-0.0` compare
+    /// unequal (IEEE says yes). Pinned because `Eq` on a float-shaped type is
+    /// exactly the sort of thing a reader assumes rather than checks.
+    #[test]
+    fn equality_is_bitwise_not_ieee() {
+        assert_eq!(F16::from_bits(0x7E00), F16::from_bits(0x7E00));
+        assert_ne!(F16::from_bits(0x0000), F16::from_bits(0x8000));
+        assert_eq!(Bf16::from_bits(0x7FC1), Bf16::from_bits(0x7FC1));
+        assert_ne!(Bf16::from_bits(0x0000), Bf16::from_bits(0x8000));
     }
 }

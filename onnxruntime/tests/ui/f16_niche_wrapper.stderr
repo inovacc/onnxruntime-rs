@@ -1,0 +1,11 @@
+error[E0200]: the trait `TensorElement` requires an `unsafe impl` declaration
+  --> tests/ui/f16_niche_wrapper.rs:56:1
+   |
+56 | impl TensorElement for Bad {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: the trait `TensorElement` enforces invariants that the compiler can't check. Review the trait documentation and make sure this implementation upholds those invariants before adding the `unsafe` keyword
+help: add `unsafe` to this trait implementation
+   |
+56 | unsafe impl TensorElement for Bad {
+   | ++++++

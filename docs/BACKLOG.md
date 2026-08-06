@@ -1,6 +1,6 @@
 # Backlog
 
-<!-- rev:004 (RFC 3339) 2026-08-06T07:32:35Z -->
+<!-- rev:005 (RFC 3339) 2026-08-06T13:02:57Z -->
 
 Deferred work and accepted trade-offs surfaced by review. **Defects** that should
 simply be fixed belong in `docs/BUGS.md`; **limitations** accepted on purpose or
@@ -319,6 +319,44 @@ that reads the inputs, expose them as a separate `Session::overridable_initializ
 field (separate, because they are optional and required inputs are not), and let
 `validate_inputs` accept a name from either list while still demanding every
 *required* input.
+
+---
+
+### BL-019 — `F16`/`Bf16` carry bits but not numbers: no `f32` conversion, so a FLOAT16 result cannot be read as a number
+
+**Status:** OPEN — deliberate scope boundary of Plan 3 T2-01, and a real gap for callers
+**Area:** `onnxruntime/src/lib.rs` (`F16`, `Bf16`)
+**Found:** Plan 3 T2-01 self-review
+
+T2-01 made FLOAT16 and BFLOAT16 *movable* — `Value::from_array` accepts them and
+`Value::try_view::<F16>()` hands the buffer back — but the newtypes are storage
+only. Their entire API is `from_bits`/`to_bits`. There is no `From<f32>`, no
+`ToFloat`, no arithmetic and no ordering.
+
+That was the right boundary for the task: the `unsafe impl` is a claim about the
+ONNX Runtime ABI, and a half-precision numeric implementation is an unrelated
+second surface that would have to be verified against IEEE 754 on its own
+evidence. But the consequence is that the first thing a caller does with a
+FLOAT16 output — look at the numbers — is something they must implement
+themselves, including subnormals, both infinities and the NaN encodings.
+
+**Fix, in preference order:**
+
+1. Add `F16::to_f32` / `F16::from_f32` (and the `Bf16` pair) as ordinary safe
+   functions, ported from ORT's own `ToFloatImpl`/`ToUint16Impl`
+   (`third_party/onnxruntime/include/onnxruntime/core/session/onnxruntime_float16.h:247`
+   onwards) so the rounding matches the runtime's, with a differential test
+   against a table of upstream's constants (`kOneBits`, `kMaxValueBits`, the
+   NaN/infinity encodings at `:72`-`:81` and `:360`-`:370`).
+2. *Or* add an optional, off-by-default `half` interop feature exposing
+   `From<F16> for half::f16` and back. Purely additive — it does not touch the
+   `unsafe impl`, which stays written against this crate's own newtype. Note the
+   version floor: `half`'s every-bit-pattern proof is its unconditional
+   `#[derive(FromBytes)]`, which exists only at `>= 2.7`; a loose `half = "2"`
+   would resolve to 2.4.1 where the derive is feature-gated.
+
+Neither is a soundness question. `F16` and `Bf16` are sound as they stand; this
+is about usability.
 
 ---
 
